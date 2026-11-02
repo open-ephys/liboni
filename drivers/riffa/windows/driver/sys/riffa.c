@@ -1315,6 +1315,24 @@ VOID RiffaEvtIoDeviceControl(IN WDFQUEUE Queue, IN WDFREQUEST Request,
 
 
 /**
+ * Returns TRUE if the device is locked by a file object other than FileObject.
+ * The lock owner and every handle of an unlocked device are allowed.
+ *
+ * DevExt - Pointer to the Device Extension
+ *
+ * FileObject - File object of the request
+ */
+static BOOLEAN RiffaIsLockedByOther(IN PDEVICE_EXTENSION DevExt, IN WDFFILEOBJECT FileObject) {
+	PVOID locked;
+
+	// Atomic read of the lock owner
+	locked = InterlockedCompareExchangePointer((PVOID volatile *)&(DevExt->lockedFile), NULL, NULL);
+	return (locked != NULL && locked != (PVOID)FileObject);
+}
+
+
+
+/**
  * Handles IRP_MJ_DEVICE_CONTROL requests for IOCTL_RIFFA_SEND.
  *	.
  * DevExt - Handle to the device extension object.
@@ -1365,8 +1383,8 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	}
 	io = (PRIFFA_FPGA_CHNL_IO)buf;
 
-	// Check if the device is locked and if the request is from the same file object
-	if (InterlockedCompareExchangePointer(&(DevExt->lockedFile), fileObject, fileObject) == fileObject) {
+	// Deny the request if the device is locked by another file object
+	if (RiffaIsLockedByOther(DevExt, fileObject)) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: fpga:%s, access denied (locked)\n", DevExt->Name);
 		WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0);
@@ -1512,8 +1530,8 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	}
 	io = (PRIFFA_FPGA_CHNL_IO)buf;
 
-	// Check if the device is locked and if the request is from the same file object
-	if (InterlockedCompareExchangePointer(&(DevExt->lockedFile), fileObject, fileObject) == fileObject) {
+	// Deny the request if the device is locked by another file object
+	if (RiffaIsLockedByOther(DevExt, fileObject)) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: fpga:%s, access denied (locked)\n", DevExt->Name);
 		WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0);
@@ -1699,11 +1717,10 @@ VOID RiffaIoctlList(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
  */
 VOID RiffaIoctlReset(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request) {
 	UINT32 i;
-	WDFFILEOBJECT fileObject;
-	fileObject = WdfRequestGetFileObject(Request);
 
-	// Check if the device is locked and if the request is from the same file object
-	if (InterlockedCompareExchangePointer(&(DevExt->lockedFile), fileObject, fileObject) == fileObject) {
+	// Check if the device is locked by another file object. Request is NULL
+	// when called from RiffaFileCleanup (the lock owner is closing).
+	if (Request != NULL && RiffaIsLockedByOther(DevExt, WdfRequestGetFileObject(Request))) {
 		WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0);
 		return;
 	}
