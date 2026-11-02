@@ -72,6 +72,8 @@ typedef struct CHNL_DIR_STATE {
 	LONG					InUse;
 	LONG					ReqdDone;
 	LONG					ExpectDone;
+	LONG					TxnActive;	// A transaction was programmed for the current request
+	LONG					DmaActive;	// DmaTransaction is executing (initialized + executed)
 	UINT64					Length;
 	UINT64					Offset;
 	UINT32					Last;
@@ -174,6 +176,7 @@ BOOLEAN RiffaProcessInterrupt(IN PDEVICE_EXTENSION DevExt, IN UINT32 Offset, IN 
 
 VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
 VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
+UINT32 RiffaReadTnfrLen(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  RiffaEvtIoDeviceControl;
 VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,

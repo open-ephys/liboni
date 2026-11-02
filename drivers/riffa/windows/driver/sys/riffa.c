@@ -1094,6 +1094,14 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFDEVICE Device) {
 				InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 0);
 				RiffaRecvDone(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
 			}
+			else if (devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].TxnActive == 0)
+			{
+				// No transaction programmed: done of a zero-length transaction or
+				// late done of a completed request. Acknowledge it (the next done
+				// waits for this read) and drop it.
+				InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 0);
+				RiffaReadTnfrLen(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
+			}
 		}
 
 		// New upstream transfer.
@@ -1134,6 +1142,13 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFDEVICE Device) {
 				InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 0);
 				RiffaSendDone(devExt, chnl);
 			}
+			else if (devExt->Chnl[chnl].TxnActive == 0)
+			{
+				// No transaction programmed: late done of a completed request.
+				// Acknowledge it (the next done waits for this read) and drop it.
+				InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 0);
+				RiffaReadTnfrLen(devExt, chnl);
+			}
 		}
 	}
 }
@@ -1144,6 +1159,22 @@ VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 	LONG doneReqd;
 	UINT32 tnfr;
 	NTSTATUS status;
+
+	// No transaction programmed: acknowledge the done and drop it.
+	if (devExt->Chnl[chnl].TxnActive == 0) {
+		RiffaReadTnfrLen(devExt, chnl);
+		return;
+	}
+
+	// No DMA transaction was started (the data went entirely to the spill
+	// buffer): there is no KMDF transaction to complete, only the request.
+	if (devExt->Chnl[chnl].DmaActive == 0) {
+		InterlockedExchange(&devExt->Chnl[chnl].ReqdDone, 0);
+		status = (devExt->HardwarePresent ? STATUS_SUCCESS : STATUS_DEVICE_DOES_NOT_EXIST);
+		tnfr = RiffaReadTnfrLen(devExt, chnl);
+		RiffaTransactionComplete(devExt, chnl, tnfr, status);
+		return;
+	}
 
 			// Check if we've requested a done (in the event of a split transaction)
 			doneReqd = InterlockedExchange(&devExt->Chnl[chnl].ReqdDone, 0);
@@ -1158,7 +1189,7 @@ VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 				// Read the actual transfer length
 				if (devExt->HardwarePresent)
 				{
-					tnfr = READ_REGISTER_ULONG(devExt->Bar0 + CHNL_REG(chnl, RIFFA_TX_TNFR_LEN_REG));
+					tnfr = READ_REGISTER_ULONG(devExt->Bar0 + CHNL_REG(chnl - RIFFA_MAX_NUM_CHNLS, RIFFA_TX_TNFR_LEN_REG));
 				}
 				else {
 					tnfr = 0;
@@ -1177,7 +1208,7 @@ VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 					// Read the actual transfer length
 					if (devExt->HardwarePresent)
 					{
-						tnfr = READ_REGISTER_ULONG(devExt->Bar0 + CHNL_REG(chnl, RIFFA_TX_TNFR_LEN_REG));
+						tnfr = READ_REGISTER_ULONG(devExt->Bar0 + CHNL_REG(chnl - RIFFA_MAX_NUM_CHNLS, RIFFA_TX_TNFR_LEN_REG));
 					}
 					else {
 						tnfr = 0;
@@ -1199,6 +1230,22 @@ VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 	LONG doneReqd;
 	UINT32 tnfr;
 	NTSTATUS status;
+
+	// No transaction programmed: acknowledge the done and drop it.
+	if (devExt->Chnl[chnl].TxnActive == 0) {
+		RiffaReadTnfrLen(devExt, chnl);
+		return;
+	}
+
+	// No DMA transaction was started (the data went entirely to the spill
+	// buffer): there is no KMDF transaction to complete, only the request.
+	if (devExt->Chnl[chnl].DmaActive == 0) {
+		InterlockedExchange(&devExt->Chnl[chnl].ReqdDone, 0);
+		status = (devExt->HardwarePresent ? STATUS_SUCCESS : STATUS_DEVICE_DOES_NOT_EXIST);
+		tnfr = RiffaReadTnfrLen(devExt, chnl);
+		RiffaTransactionComplete(devExt, chnl, tnfr, status);
+		return;
+	}
 
 	// Check if we've requested a done (in the event of a split transaction)
 			doneReqd = InterlockedExchange(&devExt->Chnl[chnl].ReqdDone, 0);
@@ -1241,6 +1288,26 @@ VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 						"riffa: fpga:%s chnl:%d, send txn split, registers remapped\n", devExt->Name, chnl));
 				}
 			}
+}
+
+/**
+ * Reads the transfer length of the last done of a channel direction. The read
+ * also acknowledges the done: the FPGA does not signal the next done of that
+ * direction until it happens. Returns 0 if the hardware is not present.
+ *
+ * DevExt - Pointer to the Device Extension
+ *
+ * Chnl - Channel number (recv channels offset by RIFFA_MAX_NUM_CHNLS)
+ */
+UINT32 RiffaReadTnfrLen(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl)
+{
+	if (!DevExt->HardwarePresent)
+		return 0;
+
+	if (Chnl < RIFFA_MAX_NUM_CHNLS)
+		return READ_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(Chnl, RIFFA_RX_TNFR_LEN_REG));
+	else
+		return READ_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(Chnl - RIFFA_MAX_NUM_CHNLS, RIFFA_TX_TNFR_LEN_REG));
 }
 
 
@@ -1465,6 +1532,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	else if (io->Last) {
 		// Program the device for zero length send (device RX) and complete
 		RiffaProgramSend(DevExt, io->Chnl, (UINT32)length, io->Offset, io->Last);
+		InterlockedExchange(&DevExt->Chnl[io->Chnl].InUse, 0);
 		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
 		return;
 	}
@@ -1472,6 +1540,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 		// Invalid request, results in no send
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: fpga:%s, ioctl send invalid, no length or last\n", DevExt->Name);
+		InterlockedExchange(&DevExt->Chnl[io->Chnl].InUse, 0);
 		WdfRequestCompleteWithInformation(Request, STATUS_INVALID_DEVICE_REQUEST, 0);
 		return;
 	}
@@ -1819,6 +1888,8 @@ VOID RiffaCompleteRequest(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 
 	// Releas the transaction
 	WdfDmaTransactionRelease(DevExt->Chnl[Chnl].DmaTransaction);
+	DevExt->Chnl[Chnl].DmaActive = 0;
+	DevExt->Chnl[Chnl].TxnActive = 0;
 
 	// Get the request (if not already cancelled).
 	WdfIoQueueRetrieveNextRequest(DevExt->Chnl[Chnl].PendingQueue, &request);
@@ -1911,8 +1982,10 @@ VOID RiffaStartRecvTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 			}
 		}
 		else {
-			// No room in user buffer, spill everything
+			// No room in user buffer, spill everything. No DMA transaction is
+			// started: only spill buffer elements are programmed.
 			DevExt->Chnl[Chnl].SpillAfter = 0;
+			InterlockedExchange(&DevExt->Chnl[Chnl].TxnActive, 1);
 			RiffaProgramScatterGather(DevExt, Chnl);
 		}
 	}
@@ -1963,7 +2036,7 @@ NTSTATUS RiffaStartDmaTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 
 	// Move the virtual address forward to the offset
 	vaddr = MmGetMdlVirtualAddress(DevExt->Chnl[Chnl].Mdl);
-	vaddr = ((UINT32 *)vaddr) + Offset;
+	vaddr = ((PUCHAR)vaddr) + Offset;
 
 	// Reduce the length by the offset amount
 	length = MmGetMdlByteCount(DevExt->Chnl[Chnl].Mdl);
@@ -1980,10 +2053,17 @@ NTSTATUS RiffaStartDmaTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 		return status;
 	}
 
+	// Mark the transaction as programmed before executing it: RiffaEvtProgramDma
+	// runs inside WdfDmaTransactionExecute and the done can arrive right after.
+	InterlockedExchange(&DevExt->Chnl[Chnl].TxnActive, 1);
+	InterlockedExchange(&DevExt->Chnl[Chnl].DmaActive, 1);
+
 	// Execute the transaction
 	status = WdfDmaTransactionExecute(DevExt->Chnl[Chnl].DmaTransaction,
 		(WDFCONTEXT)Chnl);
 	if (!NT_SUCCESS(status)) {
+		InterlockedExchange(&DevExt->Chnl[Chnl].DmaActive, 0);
+		InterlockedExchange(&DevExt->Chnl[Chnl].TxnActive, 0);
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: fpga:%s chnl:%d, WdfDmaTransactionExecute failed\n",
 			DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS));
@@ -2016,6 +2096,11 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
     UINT64 provided;
     UINT64 length;
     UINT64 spillAfter;
+
+	// Late scatter gather read of a request that was already completed:
+	// nothing is programmed, so there is nothing to provide.
+	if (DevExt->Chnl[Chnl].TxnActive == 0)
+		return;
 
 	// Stop the timer (if set)
 	WdfTimerStop(DevExt->Chnl[Chnl].Timer, FALSE);
@@ -2165,6 +2250,8 @@ VOID RiffaTransactionComplete(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 
 	// Release the DMA Transaction (ok to call this multiple times)
 	WdfDmaTransactionRelease(DevExt->Chnl[Chnl].DmaTransaction);
+	DevExt->Chnl[Chnl].DmaActive = 0;
+	DevExt->Chnl[Chnl].TxnActive = 0;
 
 	if (Chnl < RIFFA_MAX_NUM_CHNLS) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
