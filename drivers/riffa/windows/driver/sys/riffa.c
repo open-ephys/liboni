@@ -1421,6 +1421,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	PCHAR buf = NULL;
 	size_t bufSize;
 	WDFFILEOBJECT fileObject;
+	PMDL mdl;
 	
 	fileObject = WdfRequestGetFileObject(Request);
 
@@ -1474,6 +1475,29 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 		return;
 	}
 
+	// A zero-length send is a no-op: it never reaches the FPGA (the FPGA would
+	// see an empty transaction and report a stale length for its done).
+	if (length == 0) {
+		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+		return;
+	}
+
+	// Get the user space memory. The FPGA ignores the two low address bits,
+	// so the buffer must be 4-byte aligned.
+	status = WdfRequestRetrieveOutputWdmMdl(Request, &mdl);
+	if (!NT_SUCCESS(status)) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, WdfRequestRetrieveOutputWdmMdl failed\n", DevExt->Name);
+		WdfRequestCompleteWithInformation(Request, status, 0);
+		return;
+	}
+	if (((ULONG_PTR)MmGetMdlVirtualAddress(mdl)) & 0x3) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, ioctl send buffer not 4-byte aligned\n", DevExt->Name);
+		WdfRequestCompleteWithInformation(Request, STATUS_DATATYPE_MISALIGNMENT, 0);
+		return;
+	}
+
 	// Check that this isn't an already running transaction
 	if (InterlockedExchange(&DevExt->Chnl[io->Chnl].InUse, 1) == 1) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -1487,61 +1511,37 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
     reqExt = RiffaGetRequestContext(Request);
     reqExt->Chnl = io->Chnl;
 
-	// Start a send transaction.
-	if (length) {
-		// Start a DMA transaction for sending.
-		DevExt->Chnl[io->Chnl].Timeout = io->Timeout;
-		DevExt->Chnl[io->Chnl].Length = (length<<2);
-		DevExt->Chnl[io->Chnl].SpillAfter = (length<<2);
-		DevExt->Chnl[io->Chnl].Offset = (io->Offset<<2);
-		DevExt->Chnl[io->Chnl].Last = io->Last;
-		DevExt->Chnl[io->Chnl].Provided = 0;
-		DevExt->Chnl[io->Chnl].ProvidedPrev = 0;
-		DevExt->Chnl[io->Chnl].Confirmed = 0;
-		DevExt->Chnl[io->Chnl].ConfirmedPrev = 0;
-		DevExt->Chnl[io->Chnl].ReqdDone = 0;
-		DevExt->Chnl[io->Chnl].ExpectDone = 0;
+	// Start a DMA transaction for sending.
+	DevExt->Chnl[io->Chnl].Timeout = io->Timeout;
+	DevExt->Chnl[io->Chnl].Length = (length<<2);
+	DevExt->Chnl[io->Chnl].SpillAfter = (length<<2);
+	DevExt->Chnl[io->Chnl].Offset = (io->Offset<<2);
+	DevExt->Chnl[io->Chnl].Last = io->Last;
+	DevExt->Chnl[io->Chnl].Provided = 0;
+	DevExt->Chnl[io->Chnl].ProvidedPrev = 0;
+	DevExt->Chnl[io->Chnl].Confirmed = 0;
+	DevExt->Chnl[io->Chnl].ConfirmedPrev = 0;
+	DevExt->Chnl[io->Chnl].ReqdDone = 0;
+	DevExt->Chnl[io->Chnl].ExpectDone = 0;
+	DevExt->Chnl[io->Chnl].Mdl = mdl;
 
-		// Get the user space memory.
-		status = WdfRequestRetrieveOutputWdmMdl(Request, &DevExt->Chnl[io->Chnl].Mdl);
-		if (!NT_SUCCESS(status)) {
-			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-				"riffa: fpga:%s, WdfRequestRetrieveOutputWdmMdl failed\n", DevExt->Name);
-			WdfRequestCompleteWithInformation(Request, status, 0);
-			return;
-		}
-
-		// Put the WDFREQUEST into our pending queue, complete later
-        status = WdfRequestForwardToIoQueue(Request, DevExt->Chnl[io->Chnl].PendingQueue);
-		if (!NT_SUCCESS(status)) {
-			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-				"riffa: fpga:%s, ioctl send WdfRequestForwardToIoQueue failed\n",
-				DevExt->Name);
-			WdfRequestCompleteWithInformation(Request, status, 0);
-			return;
-		}
-
-		// Actually start the transaction
-		status = RiffaStartDmaTransaction(DevExt, io->Chnl, (length<<2),
-			0, WdfDmaDirectionWriteToDevice);
-		if (!NT_SUCCESS(status)) {
-			WdfRequestCompleteWithInformation(Request, status, 0);
-			return;
-		}
-	}
-	else if (io->Last) {
-		// Program the device for zero length send (device RX) and complete
-		RiffaProgramSend(DevExt, io->Chnl, (UINT32)length, io->Offset, io->Last);
+	// Put the WDFREQUEST into our pending queue, complete later
+    status = WdfRequestForwardToIoQueue(Request, DevExt->Chnl[io->Chnl].PendingQueue);
+	if (!NT_SUCCESS(status)) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, ioctl send WdfRequestForwardToIoQueue failed\n",
+			DevExt->Name);
 		InterlockedExchange(&DevExt->Chnl[io->Chnl].InUse, 0);
-		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+		WdfRequestCompleteWithInformation(Request, status, 0);
 		return;
 	}
-	else {
-		// Invalid request, results in no send
-		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl send invalid, no length or last\n", DevExt->Name);
-		InterlockedExchange(&DevExt->Chnl[io->Chnl].InUse, 0);
-		WdfRequestCompleteWithInformation(Request, STATUS_INVALID_DEVICE_REQUEST, 0);
+
+	// Actually start the transaction. On failure the request is already in
+	// the pending queue: retrieve and complete it there (clears the channel).
+	status = RiffaStartDmaTransaction(DevExt, io->Chnl, (length<<2),
+		0, WdfDmaDirectionWriteToDevice);
+	if (!NT_SUCCESS(status)) {
+		RiffaCompleteRequest(DevExt, io->Chnl, status, FALSE, TRUE);
 		return;
 	}
 }
@@ -1570,6 +1570,7 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	PCHAR buf = NULL;
 	size_t bufSize;
 	WDFFILEOBJECT fileObject;
+	PMDL mdl;
 
 	fileObject = WdfRequestGetFileObject(Request);
 
@@ -1617,6 +1618,30 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 		return;
 	}
 
+	// A receive needs room for at least one word.
+	if (length == 0) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, ioctl recv zero capacity\n", DevExt->Name);
+		WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
+		return;
+	}
+
+	// Get the user space memory. The FPGA ignores the two low address bits,
+	// so the buffer must be 4-byte aligned.
+	status = WdfRequestRetrieveOutputWdmMdl(Request, &mdl);
+	if (!NT_SUCCESS(status)) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, WdfRequestRetrieveOutputWdmMdl failed\n", DevExt->Name);
+		WdfRequestCompleteWithInformation(Request, status, 0);
+		return;
+	}
+	if (((ULONG_PTR)MmGetMdlVirtualAddress(mdl)) & 0x3) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, ioctl recv buffer not 4-byte aligned\n", DevExt->Name);
+		WdfRequestCompleteWithInformation(Request, STATUS_DATATYPE_MISALIGNMENT, 0);
+		return;
+	}
+
 	// Check that this isn't an already running transaction
 	if (InterlockedExchange(&DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].InUse, 1) == 1) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -1642,23 +1667,15 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].ConfirmedPrev = 0;
 	DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].ReqdDone = 0;
 	DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].ExpectDone = 0;
-
-	// Get the user space memory.
-	status = WdfRequestRetrieveOutputWdmMdl(Request,
-		&DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].Mdl);
-	if (!NT_SUCCESS(status)) {
-		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, WdfRequestRetrieveOutputWdmMdl failed\n", DevExt->Name);
-		WdfRequestCompleteWithInformation(Request, status, 0);
-		return;
-	}
+	DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].Mdl = mdl;
 
 	// Put the WDFREQUEST into our pending queue, complete later
     status = WdfRequestForwardToIoQueue(Request,
     	DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].PendingQueue);
 	if (!NT_SUCCESS(status)) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl send WdfRequestForwardToIoQueue failed\n", DevExt->Name);
+			"riffa: fpga:%s, ioctl recv WdfRequestForwardToIoQueue failed\n", DevExt->Name);
+		InterlockedExchange(&DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].InUse, 0);
 		WdfRequestCompleteWithInformation(Request, status, 0);
 		return;
 	}
