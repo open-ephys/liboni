@@ -69,6 +69,56 @@ struct fpga_t
 HANDLE get_device(UINT32 index, BOOLEAN overlapped);
 DWORD fill_device_info(fpga_info_list * info);
 
+// Result of riffa_ioctl()
+#define RIFFA_IO_OK			0	// Completed successfully
+#define RIFFA_IO_START		1	// DeviceIoControl failed, the request never went pending
+#define RIFFA_IO_COMPLETE	2	// The request went pending and completed with an error
+#define RIFFA_IO_NOEVENT	3	// No event could be created, the request was not issued
+
+/**
+ * Issues an IOCTL on the (overlapped) device handle and waits for it on its own
+ * event. Never wait on the file handle itself: other I/O on the same handle from
+ * other threads can wake that wait early or make it miss the completion. The
+ * event is closed on every path. On failure, GetLastError() holds the error and
+ * *BytesReturned what the driver reported (RIFFA_IO_COMPLETE only).
+ */
+static int riffa_ioctl(HANDLE dev, DWORD code, LPVOID in, DWORD inLen, LPVOID out,
+	DWORD outLen, ULONG * BytesReturned) {
+	OVERLAPPED overlapStruct = {0};
+	BOOL status;
+	DWORD err = ERROR_SUCCESS;
+	int result = RIFFA_IO_OK;
+
+	// Create a call specific event to wait on.
+	overlapStruct.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+	if (overlapStruct.hEvent == NULL) {
+		printf("CreateEvent failed. Error: %lu\n", GetLastError());
+		return RIFFA_IO_NOEVENT;
+	}
+
+	status = DeviceIoControl(dev, code, in, inLen, out, outLen, BytesReturned,
+		&overlapStruct);
+	if (!status) {
+		err = GetLastError();
+		if (err == ERROR_IO_PENDING) {
+			// Wait for the IOCTL to complete and get the return value
+			status = GetOverlappedResult(dev, &overlapStruct, BytesReturned, TRUE);
+			if (!status) {
+				err = GetLastError();
+				result = RIFFA_IO_COMPLETE;
+			}
+		}
+		else {
+			result = RIFFA_IO_START;
+		}
+	}
+
+	CloseHandle(overlapStruct.hEvent);
+	if (result != RIFFA_IO_OK)
+		SetLastError(err);
+	return result;
+}
+
 fpga_t * RIFFACALL fpga_open(int id) {
 	fpga_t * fpga;
 
@@ -90,7 +140,7 @@ fpga_t * RIFFACALL fpga_open(int id) {
 
 void RIFFACALL fpga_close(fpga_t * fpga) {
 	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
+	if (fpga == NULL || fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
 		printf("Invalid fpga_t device handle\n");
 		return;
 	}
@@ -106,13 +156,11 @@ void RIFFACALL fpga_close(fpga_t * fpga) {
 int RIFFACALL fpga_send(fpga_t * fpga, int chnl, void * data, int len,
 	int destoff, int last, long long timeout) {
 	RIFFA_FPGA_CHNL_IO io;
-	OVERLAPPED overlapStruct = {0};
-	HANDLE evt;
-	BOOLEAN status;
+	int result;
 	ULONG wordsReturned;
 
 	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
+	if (fpga == NULL || fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
 		printf("Invalid fpga_t device handle\n");
 		return -1;
 	}
@@ -125,47 +173,33 @@ int RIFFACALL fpga_send(fpga_t * fpga, int chnl, void * data, int len,
 	io.Last = last;
 	io.Timeout = timeout;
 
-	// Create a thread specific event to wait on.
-	evt = CreateEvent(NULL, TRUE, TRUE, NULL);
-	overlapStruct.hEvent = evt;
-
 	// Call IOCTL with IOCTL_RIFFA_SEND
-	status = DeviceIoControl(fpga->dev, IOCTL_RIFFA_SEND, (LPVOID)&io,
-		sizeof(io), data, (len<<2), &wordsReturned, &overlapStruct);
-	if(!status) {
-		// Should be the IO Pending error
-		if(GetLastError() == ERROR_IO_PENDING) {
-			// Wait for the IOCTL to complete and get the return value
-			WaitForSingleObject(evt, INFINITE);
-			status = GetOverlappedResult(fpga->dev, &overlapStruct,
-				&wordsReturned, FALSE);
-			if(!status) {
-				if (GetLastError() == ERROR_OPERATION_ABORTED)
-					printf("Operation timed out or was aborted\n");
-				else
-					printf("Error in send. Chnl: %d, offset: %d, Timeout: %lld, GetOverlappedResult: %d\n", chnl, destoff, timeout, GetLastError());
-                return -1000 - wordsReturned;
-			}
-		}
-		else {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
-            return -1;
-		}
+	result = riffa_ioctl(fpga->dev, IOCTL_RIFFA_SEND, (LPVOID)&io,
+		sizeof(io), data, (len<<2), &wordsReturned);
+	if (result == RIFFA_IO_COMPLETE) {
+		if (GetLastError() == ERROR_OPERATION_ABORTED)
+			printf("Operation timed out or was aborted\n");
+		else
+			printf("Error in send. Chnl: %d, offset: %d, Timeout: %lld, GetOverlappedResult: %d\n", chnl, destoff, timeout, GetLastError());
+		return -1000 - wordsReturned;
 	}
-	CloseHandle(evt);
+	if (result == RIFFA_IO_START) {
+		printf("Error in DeviceIoControl: %d\n", GetLastError());
+		return -1;
+	}
+	if (result == RIFFA_IO_NOEVENT)
+		return -1;
 	return wordsReturned;
 }
 
 int inline RIFFACALL fpga_recv_topt(fpga_t * fpga, int chnl, void * data, int len,
 	long long timeout, int supressTimeoutMsg) {
 	RIFFA_FPGA_CHNL_IO io;
-	OVERLAPPED overlapStruct = {0};
-	HANDLE evt;
-	BOOLEAN status;
+	int result;
 	ULONG wordsReturned;
 
 	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
+	if (fpga == NULL || fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
 		printf("Invalid fpga_t device handle\n");
 		return -1;
 	}
@@ -176,37 +210,25 @@ int inline RIFFACALL fpga_recv_topt(fpga_t * fpga, int chnl, void * data, int le
 	io.Length = len;
 	io.Timeout = timeout;
 
-	// Create a thread specific event to wait on.
-	evt = CreateEvent(NULL, TRUE, TRUE, NULL);
-	overlapStruct.hEvent = evt;
-
 	// Call IOCTL with IOCTL_RIFFA_RECV
-	status = DeviceIoControl(fpga->dev, IOCTL_RIFFA_RECV, (LPVOID)&io,
-		sizeof(io), data, (len<<2), &wordsReturned, &overlapStruct);
-	if(!status) {
-		// Should be the IO Pending error
-		if(GetLastError() == ERROR_IO_PENDING) {
-			// Wait for the IOCTL to complete and get the return value
-			WaitForSingleObject(evt, INFINITE);
-			status = GetOverlappedResult(fpga->dev, &overlapStruct,
-				&wordsReturned, FALSE);
-			if(!status) {
-				if (GetLastError() == ERROR_OPERATION_ABORTED)
-				{
-					if (supressTimeoutMsg == 0)
-						printf("Operation timed out or was aborted\n");
-				}
-				else
-					printf("Error in recv. Chnl: %d, Timeout: %lld, GetOverlappedResult: %d\n", chnl, timeout, GetLastError());
-                return -1000 - wordsReturned;
-			}
+	result = riffa_ioctl(fpga->dev, IOCTL_RIFFA_RECV, (LPVOID)&io,
+		sizeof(io), data, (len<<2), &wordsReturned);
+	if (result == RIFFA_IO_COMPLETE) {
+		if (GetLastError() == ERROR_OPERATION_ABORTED)
+		{
+			if (supressTimeoutMsg == 0)
+				printf("Operation timed out or was aborted\n");
 		}
-		else {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
-            return -1;
-		}
+		else
+			printf("Error in recv. Chnl: %d, Timeout: %lld, GetOverlappedResult: %d\n", chnl, timeout, GetLastError());
+		return -1000 - wordsReturned;
 	}
-    CloseHandle(evt);
+	if (result == RIFFA_IO_START) {
+		printf("Error in DeviceIoControl: %d\n", GetLastError());
+		return -1;
+	}
+	if (result == RIFFA_IO_NOEVENT)
+		return -1;
 	return wordsReturned;
 }
 
@@ -222,106 +244,46 @@ int RIFFACALL fpga_recv_noTimeoutMsg(fpga_t* fpga, int chnl, void* data, int len
 	return fpga_recv_topt(fpga, chnl, data, len, timeout, 1);
 }
 
-void RIFFACALL fpga_reset(fpga_t * fpga) {
-	BOOLEAN status;
-	OVERLAPPED overlapStruct = {0};
+/**
+ * Issues one of the IOCTLs without data (reset, lock, unlock, reload request).
+ * Returns 0 on success, -1 on failure. ACCESS_DENIED completions are not printed
+ * when quietDenied is set (the caller does not hold or cannot take the lock).
+ */
+static int riffa_simple_ioctl(fpga_t * fpga, DWORD code, int quietDenied) {
+	int result;
 	ULONG wordsReturned;
 
 	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
+	if (fpga == NULL || fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
 		printf("Invalid fpga_t device handle\n");
-		return;
+		return -1;
 	}
 
-	// Call IOCTL with IOCTL_RIFFA_RESET. Must use the overlapped struct as the
-	// device was opened with overlap support.
-	status = DeviceIoControl(fpga->dev, IOCTL_RIFFA_RESET, NULL, 0, NULL, 0,
-		&wordsReturned, &overlapStruct);
-	if(!status) {
-		// Should be the IO Pending error
-		if(GetLastError() == ERROR_IO_PENDING) {
-			// Wait for the IOCTL to complete and get the return value
-			status = GetOverlappedResult(fpga->dev, &overlapStruct,
-				&wordsReturned, TRUE);
-			if(!status)
-				printf("Error in GetOverlappedResult: %d\n", GetLastError());
-		}
-		else {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
-		}
+	result = riffa_ioctl(fpga->dev, code, NULL, 0, NULL, 0, &wordsReturned);
+	if (result == RIFFA_IO_COMPLETE) {
+		if (!quietDenied || GetLastError() != ERROR_ACCESS_DENIED)
+			printf("Error in GetOverlappedResult: %d\n", GetLastError());
+		return -1;
 	}
+	if (result == RIFFA_IO_START) {
+		printf("Error in DeviceIoControl: %d\n", GetLastError());
+		return -1;
+	}
+	if (result == RIFFA_IO_NOEVENT)
+		return -1;
+	return 0;
+}
+
+void RIFFACALL fpga_reset(fpga_t * fpga) {
+	riffa_simple_ioctl(fpga, IOCTL_RIFFA_RESET, 0);
 }
 
 int RIFFACALL fpga_lock(fpga_t * fpga) {
-	BOOLEAN status;
-	OVERLAPPED overlapStruct = {0};
-	ULONG wordsReturned;
-
-	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
-		printf("Invalid fpga_t device handle\n");
-		return -1;
-	}
-
-	// Call IOCTL with IOCTL_RIFFA_RESET. Must use the overlapped struct as the
-	// device was opened with overlap support.
-	status = DeviceIoControl(fpga->dev, IOCTL_RIFFA_LOCK, NULL, 0, NULL, 0,
-		&wordsReturned, &overlapStruct);
-	if(!status) {
-		// Should be the IO Pending error
-		if(GetLastError() == ERROR_IO_PENDING) {
-			// Wait for the IOCTL to complete and get the return value
-			status = GetOverlappedResult(fpga->dev, &overlapStruct,
-				&wordsReturned, TRUE);
-			if(!status) 
-            {
-                if (GetLastError() != ERROR_ACCESS_DENIED)
-                    printf("Error in GetOverlappedResult: %d\n", GetLastError());
-                return -1;
-            }
-		}
-		else {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
-            return -1;
-		}
-	}
-    return 0;
+	return riffa_simple_ioctl(fpga, IOCTL_RIFFA_LOCK, 1);
 }
 
 int RIFFACALL fpga_unlock(fpga_t * fpga) {
-	BOOLEAN status;
-	OVERLAPPED overlapStruct = {0};
-	ULONG wordsReturned;
-
-	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
-		printf("Invalid fpga_t device handle\n");
-		return -1;
-	}
-
-	// Call IOCTL with IOCTL_RIFFA_RESET. Must use the overlapped struct as the
-	// device was opened with overlap support.
-	status = DeviceIoControl(fpga->dev, IOCTL_RIFFA_UNLOCK, NULL, 0, NULL, 0,
-		&wordsReturned, &overlapStruct);
-	if(!status) {
-		// Should be the IO Pending error
-		if(GetLastError() == ERROR_IO_PENDING) {
-			// Wait for the IOCTL to complete and get the return value
-			status = GetOverlappedResult(fpga->dev, &overlapStruct,
-				&wordsReturned, TRUE);
-			if(!status) 
-            {
-				if (GetLastError() != ERROR_ACCESS_DENIED)
-                    printf("Error in GetOverlappedResult: %d\n", GetLastError());
-                return -1;
-            }
-		}
-		else {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
-            return -1;
-		}
-	}
-    return 0;
+	return riffa_simple_ioctl(fpga, IOCTL_RIFFA_UNLOCK, 1);
 }
 
 int RIFFACALL fpga_list(fpga_info_list * list) {
@@ -331,39 +293,7 @@ int RIFFACALL fpga_list(fpga_info_list * list) {
 }
 
 int RIFFACALL fpga_driver_request_reload(fpga_t* fpga) {
-	BOOLEAN status;
-	OVERLAPPED overlapStruct = { 0 };
-	ULONG wordsReturned;
-
-	// Validate the device handle
-	if (fpga->dev == NULL || fpga->dev == INVALID_HANDLE_VALUE) {
-		printf("Invalid fpga_t device handle\n");
-		return -1;
-	}
-
-	// Call IOCTL with IOCTL_RIFFA_RELOADRQ. Must use the overlapped struct as the
-	// device was opened with overlap support.
-	status = DeviceIoControl(fpga->dev, IOCTL_RIFFA_RELOADRQ, NULL, 0, NULL, 0,
-		&wordsReturned, &overlapStruct);
-	if (!status) {
-		// Should be the IO Pending error
-		if (GetLastError() == ERROR_IO_PENDING) {
-			// Wait for the IOCTL to complete and get the return value
-			status = GetOverlappedResult(fpga->dev, &overlapStruct,
-				&wordsReturned, TRUE);
-			if (!status)
-			{
-				if (GetLastError() != ERROR_ACCESS_DENIED)
-					printf("Error in GetOverlappedResult: %d\n", GetLastError());
-				return -1;
-			}
-		}
-		else {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
-			return -1;
-		}
-	}
-	return 0;
+	return riffa_simple_ioctl(fpga, IOCTL_RIFFA_RELOADRQ, 1);
 }
 
 /**
@@ -432,9 +362,11 @@ HANDLE get_device(UINT32 index, BOOLEAN overlapped) {
         return INVALID_HANDLE_VALUE;
     }
 
-	// Prepare the security attributes for interitance.
+	// Prepare the security attributes. The handle is not inheritable: a copy in
+	// a child process would keep the device open after fpga_close (no cleanup
+	// reset, lock kept) until that child exits.
 	secAttr.nLength = sizeof(SECURITY_ATTRIBUTES);
-	secAttr.bInheritHandle = TRUE;
+	secAttr.bInheritHandle = FALSE;
 	secAttr.lpSecurityDescriptor = NULL;
 
 	// Get the device handle itself (finally!)
@@ -468,13 +400,15 @@ DWORD fill_device_info(fpga_info_list * info) {
     UINT32 i;
     ULONG wordsReturned;
     HANDLE dev;
+    DWORD err;
 
     //  Retreive the device information for all RIFFA devices.
     devInfo = SetupDiGetClassDevs(&GUID_RIFFA_INTERFACE, NULL, NULL,
     	DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
 	if (devInfo == INVALID_HANDLE_VALUE) {
-        printf("SetupDiGetClassDevs failed, Error: %d\n", GetLastError());
-        return GetLastError();
+        err = GetLastError();
+        printf("SetupDiGetClassDevs failed, Error: %d\n", err);
+        return err;
 	}
 
     //  Initialize the appropriate data structures for the SetupDi calls.
@@ -487,10 +421,11 @@ DWORD fill_device_info(fpga_info_list * info) {
     	i, &devIntfData)) {
         // Determine the size required for the devIntfData
         SetupDiGetDeviceInterfaceDetail(devInfo, &devIntfData, NULL, 0, &size, NULL);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-            printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", GetLastError());
+        err = GetLastError();
+        if (err != ERROR_INSUFFICIENT_BUFFER) {
+            printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", err);
 			SetupDiDestroyDeviceInfoList(devInfo);
-            return GetLastError();
+            return err;
         }
 
 		// Create the SP_DEVICE_INTERFACE_DETAIL_DATA
@@ -506,31 +441,34 @@ DWORD fill_device_info(fpga_info_list * info) {
 		status = SetupDiGetDeviceInterfaceDetail(devInfo, &devIntfData, devIntfDetail,
 			size, NULL, &devInfoData);
 		if (!status) {
-			printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", GetLastError());
+			err = GetLastError();
+			printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", err);
 	        free(devIntfDetail);
 			SetupDiDestroyDeviceInfoList(devInfo);
-			return GetLastError();
+			return err;
 		}
 
 		// Get the device handle itself (no overlap)
 		dev = CreateFile(devIntfDetail->DevicePath, GENERIC_READ|GENERIC_WRITE,
 			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 		if (dev == INVALID_HANDLE_VALUE) {
-			printf("CreateFile failed.  Error:%d\n", GetLastError());
+			err = GetLastError();
+			printf("CreateFile failed.  Error:%d\n", err);
 	        free(devIntfDetail);
 			SetupDiDestroyDeviceInfoList(devInfo);
-			return GetLastError();
+			return err;
 		}
 
 		// Call IOCTL with IOCTL_RIFFA_LIST
 		status = DeviceIoControl(dev, IOCTL_RIFFA_LIST, (LPVOID)&i, sizeof(i),
 			(LPVOID)info, sizeof(*info), &wordsReturned, NULL);
 		if (!status) {
-			printf("Error in DeviceIoControl: %d\n", GetLastError());
+			err = GetLastError();
+			printf("Error in DeviceIoControl: %d\n", err);
 	        CloseHandle(dev);
 	        free(devIntfDetail);
 			SetupDiDestroyDeviceInfoList(devInfo);
-			return GetLastError();
+			return err;
 		}
 		info->num_fpgas = info->num_fpgas + 1;
 
