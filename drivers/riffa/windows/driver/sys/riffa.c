@@ -106,7 +106,7 @@ NTSTATUS DriverEntry(IN PDRIVER_OBJECT  DriverObject, IN PUNICODE_STRING Registr
 
 		// Cleanup tracing here because DriverContextCleanup will not be called
 		// as we have failed to create WDFDRIVER object itself.
-#ifdef DBG
+#if DBG
 		WPP_CLEANUP(DriverObject);
 #endif
 	}
@@ -340,10 +340,10 @@ VOID RiffaFileCleanup(WDFFILEOBJECT FileObject)
  *	.
  * Driver - handle to a WDF Driver object.
  */
-VOID RiffaEvtDriverContextCleanup(IN WDFDRIVER Driver) {
+VOID RiffaEvtDriverContextCleanup(IN WDFOBJECT Driver) {
 	PAGED_CODE ();
-#ifdef DBG
-	WPP_CLEANUP(WdfDriverWdmGetDriverObject(Driver));
+#if DBG
+	WPP_CLEANUP(WdfDriverWdmGetDriverObject((WDFDRIVER)Driver));
 #else
 	(void)Driver;
 #endif
@@ -507,8 +507,6 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
         devExt->HardwarePresent = FALSE;
         return STATUS_DEVICE_DOES_NOT_EXIST; // Disconnection during enumeration
     }
-	devExt->NumChnls = (info & 0xF);
-	devExt->MaxNumScatterGatherElems = RIFFA_MIN_NUM_SG_ELEMS*((info>>19) & 0xF);
 
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
 		"riffa: found FPGA with name: %s\n", devExt->Name);
@@ -559,6 +557,23 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 		return STATUS_DEVICE_CONFIGURATION_ERROR;
 	}
 
+	// The per-channel objects below and the spill buffer (created last) live
+	// as long as the device. A stop/start without removal (resource rebalance)
+	// calls this again: keep them. Any new bitstream comes with a new device
+	// (reprogramming drops the link), so the design must be the same one.
+	if (devExt->SpillBuffer != NULL) {
+		if (devExt->NumChnls != (info & 0xF) ||
+			devExt->MaxNumScatterGatherElems != RIFFA_MIN_NUM_SG_ELEMS*((info>>19) & 0xF)) {
+			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+				"riffa: fpga:%s, design changed across a restart!\n", devExt->Name);
+			return STATUS_DEVICE_CONFIGURATION_ERROR;
+		}
+		return STATUS_SUCCESS;
+	}
+
+	devExt->NumChnls = (info & 0xF);
+	devExt->MaxNumScatterGatherElems = RIFFA_MIN_NUM_SG_ELEMS*((info>>19) & 0xF);
+
     // Allocate IO queues, common buffers, DMA transactions, spin locks, timers for each channel.
 	for (i = 0; i < devExt->NumChnls; i++) {
 		// Create a new manual IO Queue for pending requests.
@@ -595,7 +610,7 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 		devExt->Chnl[i].CommonBufferBaseLA =
 			WdfCommonBufferGetAlignedLogicalAddress(devExt->Chnl[i].CommonBuffer);
 
-		status = WdfCommonBufferCreate(devExt->DmaEnabler, RIFFA_MIN_SG_BUF_SIZE*((info>>19) & 0x1F),
+		status = WdfCommonBufferCreate(devExt->DmaEnabler, RIFFA_MIN_SG_BUF_SIZE*((info>>19) & 0xF),
 			WDF_NO_OBJECT_ATTRIBUTES, &devExt->Chnl[RIFFA_MAX_NUM_CHNLS + i].CommonBuffer);
 		if (!NT_SUCCESS(status)) {
 			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -929,16 +944,17 @@ NTSTATUS RiffaReadHardwareIds(IN PDEVICE_EXTENSION DevExt) {
 
 	// Read Device HardwareID. Should be something like:
 	// PCI\VEN_10B5&DEV_515A&SUBSYS_905610B5&REV_02
-	status = IoGetDeviceProperty(pdo, DevicePropertyHardwareID, 2048,
-		(PVOID)hwIds, (PULONG)&length);
+	// Leave room for the terminator added below.
+	status = IoGetDeviceProperty(pdo, DevicePropertyHardwareID,
+		sizeof(hwIds) - sizeof(WCHAR), (PVOID)hwIds, (PULONG)&length);
 	if(!NT_SUCCESS(status)) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: IoGetDeviceProperty failed\n");
 		return status;
 	}
 
-	// Null terminate the string.
-	hwIds[length] = 0; // Add null-char
+	// Null terminate the string (length is in bytes).
+	hwIds[length / sizeof(WCHAR)] = 0; // Add null-char
 
 	// Search for the device id.
 	id = wcsstr(hwIds, L"DEV_");
@@ -949,7 +965,8 @@ NTSTATUS RiffaReadHardwareIds(IN PDEVICE_EXTENSION DevExt) {
 	}
 
 	// Null terminate after the 4 char id and convert into an int.
-	hwIds[((int)(id - hwIds)) + 8] = 0; // Add null-char
+	if (wcslen(id) > 8)
+		id[8] = 0; // Add null-char
 	swscanf_s(id + 4, L"%x", &DevExt->DeviceId);
 
 	// Search for the vendor id.
@@ -959,7 +976,8 @@ NTSTATUS RiffaReadHardwareIds(IN PDEVICE_EXTENSION DevExt) {
 			"riffa: bad DevicePropertyHardwareID, no vendor id in: %S\n", hwIds);
 		return STATUS_DEVICE_CONFIGURATION_ERROR;
 	}
-	hwIds[((int)(id - hwIds)) + 8] = 0; // Add null-char
+	if (wcslen(id) > 8)
+		id[8] = 0; // Add null-char
 	swscanf_s(id + 4, L"%x", &DevExt->VendorId);
 
 	return STATUS_SUCCESS;
@@ -1142,9 +1160,9 @@ BOOLEAN RiffaProcessInterrupt(IN PDEVICE_EXTENSION DevExt, IN UINT32 Offset,
  *	.
  * Interupt - Handle to WDFINTERRUPT Object for this device.
  *
- * Device - WDFDEVICE object passed to InterruptCreate
+ * Device - the interrupt's parent object (the WDFDEVICE)
  */
-VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFDEVICE Device) {
+VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 	PDEVICE_EXTENSION devExt;
 	INTR_CHNL_DIR_DATA intrData[2 * RIFFA_MAX_NUM_CHNLS];
 	UINT32 chnl;
