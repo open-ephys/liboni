@@ -46,6 +46,15 @@
 // Watchdog timer interval (in milliseconds)
 #define RIFFA_WATCHDOG_INTERVAL (1000) 
 
+// Tolerance when checking a timeout deadline (1 ms, in 100 ns units)
+#define RIFFA_TIMER_SLACK (10000)
+
+// Time the send buffers stay mapped after a reset that interrupted DMA, before
+// the second reset and their release (in milliseconds). It must exceed the PCIe
+// completion timeout (default range 50 us - 50 ms): reads the FPGA issued before
+// the reset can still be served by the host until then.
+#define RIFFA_RESET_GRACE_MS (100)
+
 // The structure used to hold data transfer information
 typedef struct RIFFA_FPGA_CHNL_IO {
 	UINT32					Id;
@@ -74,6 +83,16 @@ typedef struct CHNL_DIR_STATE {
 	LONG					ExpectDone;
 	LONG					TxnActive;	// A transaction was programmed for the current request
 	LONG					DmaActive;	// DmaTransaction is executing (initialized + executed)
+	PKTHREAD				LockOwner;	// Thread holding SpinLock (NULL if free)
+	PSCATTER_GATHER_LIST	PendingSgList;	// SG list of a deferred RiffaEvtProgramDma
+	WDFDPC					ProgramDmaDpc;	// Programs PendingSgList with the lock held
+	ULONGLONG				TimerDeadline;	// Interrupt time at which the armed timeout expires
+	WDFREQUEST				CplRequest;	// Request to complete once SpinLock is released
+	NTSTATUS				CplStatus;
+	ULONG_PTR				CplInfo;
+	WDFREQUEST				ActiveRequest;	// Request currently owning the channel direction
+	LIST_ENTRY				CanceledList;	// Cancelled requests waiting for CancelWorkItem (CancelLock)
+	WDFWORKITEM				CancelWorkItem;
 	UINT64					Length;
 	UINT64					Offset;
 	UINT32					Last;
@@ -124,7 +143,13 @@ typedef struct _DEVICE_EXTENSION {
 	PUCHAR 					SpillBufferBase;
 	PHYSICAL_ADDRESS 		SpillBufferBaseLA;	// Logical Address
 	WDFFILEOBJECT			lockedFile;
-	BOOLEAN					HardwarePresent;
+	BOOLEAN					HardwarePresent;	// BAR0 mapped, device in D0 and answering
+	WDFSPINLOCK				DevLock;		// Serializes resets and InterruptsEnabled
+	WDFSPINLOCK				CancelLock;		// Guards the CanceledList of all channels (never held across WDF calls)
+	LONG					ResetSeq;		// Incremented by every RiffaResetDevice (all channel locks held)
+	volatile LONG			ResetInProgress;	// Reset without the interrupt lock: the ISR stays out of BAR0
+	volatile LONG			IsrActive;		// Number of ISRs running (see ResetInProgress)
+	BOOLEAN					InterruptsEnabled;	// Between D0EntryPostInterruptsEnabled and D0ExitPreInterruptsDisabled
 	WDFTIMER				WatchdogTimer;
 	WDFWORKITEM				WatchdogWorkItem;
 	LONG					ReloadRequested; // reload driver request after reconfiguration
@@ -133,9 +158,11 @@ typedef struct _DEVICE_EXTENSION {
 // The request extension for the request object
 typedef struct _REQUEST_EXTENSION {
 	UINT32 					Chnl;
+	LIST_ENTRY				CancelEntry;	// Link in the channel's CanceledList
 } REQUEST_EXTENSION, *PREQUEST_EXTENSION;
 
-// The timer extension for the timer object
+// The timer extension for the timer object (channel number context, also used
+// by the cancel work items)
 typedef struct _TIMER_EXTENSION {
 	UINT32 					Chnl;
 } TIMER_EXTENSION, *PTIMER_EXTENSION;
@@ -163,10 +190,12 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE RiffaEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE RiffaEvtDeviceReleaseHardware;
 EVT_WDF_DEVICE_D0_ENTRY RiffaEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT RiffaEvtDeviceD0Exit;
+EVT_WDF_DEVICE_D0_ENTRY_POST_INTERRUPTS_ENABLED RiffaEvtDeviceD0EntryPostInterruptsEnabled;
+EVT_WDF_DEVICE_D0_EXIT_PRE_INTERRUPTS_DISABLED RiffaEvtDeviceD0ExitPreInterruptsDisabled;
 EVT_WDF_DEVICE_SURPRISE_REMOVAL RiffaEvtDeviceSurpriseRemoval;
 NTSTATUS RiffaReadHardwareIds(IN PDEVICE_EXTENSION DevExt);
 
-EVT_WDF_IO_QUEUE_IO_STOP RiffaEvtIoStop;
+EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE RiffaEvtIoCanceledOnQueue;
 
 EVT_WDF_FILE_CLEANUP RiffaFileCleanup;
 
@@ -176,7 +205,7 @@ BOOLEAN RiffaProcessInterrupt(IN PDEVICE_EXTENSION DevExt, IN UINT32 Offset, IN 
 
 VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
 VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
-UINT32 RiffaReadTnfrLen(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
+UINT32 RiffaReadTnfrLen(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl, OUT NTSTATUS * Status);
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  RiffaEvtIoDeviceControl;
 VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
@@ -192,7 +221,22 @@ VOID RiffaIoctlRequestReload(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request)
 EVT_WDF_WORKITEM RiffaEvtReloadDriver;
 
 VOID RiffaCompleteRequest(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl, IN NTSTATUS Status, IN BOOLEAN TimedOut, IN BOOLEAN ClearReady);
+VOID RiffaCompleteRequestEx(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl, IN NTSTATUS Status, IN BOOLEAN TimedOut,
+	IN BOOLEAN ClearReady, IN WDFREQUEST Request);
+VOID RiffaChnlLock(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
+VOID RiffaChnlUnlock(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
+BOOLEAN RiffaChnlValid(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
+VOID RiffaStartTimer(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
+VOID RiffaResetDevice(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status, IN BOOLEAN PowerDown,
+	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl);
+VOID RiffaMarkHardwareAbsent(IN PDEVICE_EXTENSION DevExt);
+VOID RiffaResetHardware(IN PDEVICE_EXTENSION DevExt);
+VOID RiffaResetWithGrace(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status,
+	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl);
+VOID RiffaReleaseDma(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 EVT_WDF_TIMER RiffaEvtTimerFunc;
+EVT_WDF_WORKITEM RiffaEvtCancelWorker;
+EVT_WDF_DPC RiffaEvtProgramDmaDpc;
 
 EVT_WDF_TIMER RiffaWatchdogTimerFunc;
 EVT_WDF_WORKITEM RiffaEvtWatchdogWorker;
