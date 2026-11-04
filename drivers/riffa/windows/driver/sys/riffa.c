@@ -306,10 +306,10 @@ VOID RiffaFileCleanup(WDFFILEOBJECT FileObject)
 	device = WdfFileObjectGetDevice(FileObject);
 	devExt = RiffaGetDeviceContext(device);
 
-	if (InterlockedCompareExchangePointer(&(devExt->lockedFile), devExt->lockedFile, devExt->lockedFile) == FileObject)
+	if (InterlockedCompareExchangePointer((PVOID volatile *)&(devExt->lockedFile), NULL, NULL) == FileObject)
 	{
 		RiffaIoctlReset(devExt, NULL);
-		InterlockedExchangePointer(&(devExt->lockedFile), NULL);
+		InterlockedExchangePointer((PVOID volatile *)&(devExt->lockedFile), NULL);
 
 		if (InterlockedCompareExchange(&(devExt->ReloadRequested),FALSE,TRUE))
 		{
@@ -443,6 +443,7 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 	PCM_PARTIAL_RESOURCE_DESCRIPTOR desc;
 	BOOLEAN foundBar0 = FALSE;
 	UINT32 info;
+	UINT32 busWidth;
 	UINT32 i;
 
 	UNREFERENCED_PARAMETER(Resources);
@@ -471,7 +472,7 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 						desc->u.Memory.Length, MmNonCached);
 					if (!devExt->Bar0) {
 						DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-							"riffa: unable to map BAR memory %08I64X, length %d",
+							"riffa: unable to map BAR memory %08I64X, length %lu",
 							desc->u.Memory.Start.QuadPart, desc->u.Memory.Length);
 						return STATUS_INSUFFICIENT_RESOURCES;
 					}
@@ -507,6 +508,8 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
         devExt->HardwarePresent = FALSE;
         return STATUS_DEVICE_DOES_NOT_EXIST; // Disconnection during enumeration
     }
+	// FPGA data path width in 32-bit words (1, 2, 4 or 8), checked below
+	busWidth = (info>>19) & 0xF;
 
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
 		"riffa: found FPGA with name: %s\n", devExt->Name);
@@ -515,15 +518,15 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
 		"riffa: device id: 0x%04X\n", devExt->DeviceId);
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-		"riffa: number of channels: %d\n", (info & 0xF));
+		"riffa: number of channels: %u\n", (info & 0xF));
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-		"riffa: bus interface width: %d\n", ((info>>19) & 0xF)<<5);
+		"riffa: bus interface width: %u\n", busWidth<<5);
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-		"riffa: bus master enabled: %d\n", ((info>>4) & 0x1));
+		"riffa: bus master enabled: %u\n", ((info>>4) & 0x1));
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-		"riffa: negotiated link width: %d\n", ((info>>5) & 0x3F));
+		"riffa: negotiated link width: %u\n", ((info>>5) & 0x3F));
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
-		"riffa: negotiated link rate: %d MTs\n", ((info>>11) & 0x3)*2500);
+		"riffa: negotiated link rate: %u MTs\n", ((info>>11) & 0x3)*2500);
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
 		"riffa: max downstream payload: %d bytes\n", 128<<((info>>13) & 0x7));
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
@@ -551,7 +554,7 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 	}
 
 	// Check for valid bus width
-	if (((info>>19) & 0xF) == 0 || ((info>>19) & 0xF) > RIFFA_MAX_BUS_WIDTH_PARAM) {
+	if (busWidth == 0 || busWidth > RIFFA_MAX_BUS_WIDTH_PARAM) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: bad bus width!\n");
 		return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -563,7 +566,7 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 	// (reprogramming drops the link), so the design must be the same one.
 	if (devExt->SpillBuffer != NULL) {
 		if (devExt->NumChnls != (info & 0xF) ||
-			devExt->MaxNumScatterGatherElems != RIFFA_MIN_NUM_SG_ELEMS*((info>>19) & 0xF)) {
+			devExt->MaxNumScatterGatherElems != RIFFA_MIN_NUM_SG_ELEMS*busWidth) {
 			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 				"riffa: fpga:%s, design changed across a restart!\n", devExt->Name);
 			return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -572,7 +575,7 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 	}
 
 	devExt->NumChnls = (info & 0xF);
-	devExt->MaxNumScatterGatherElems = RIFFA_MIN_NUM_SG_ELEMS*((info>>19) & 0xF);
+	devExt->MaxNumScatterGatherElems = RIFFA_MIN_NUM_SG_ELEMS*busWidth;
 
     // Allocate IO queues, common buffers, DMA transactions, spin locks, timers for each channel.
 	for (i = 0; i < devExt->NumChnls; i++) {
@@ -597,8 +600,11 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 			return status;
 		}
 
-		// Common buffer creation, not cached.
-		status = WdfCommonBufferCreate(devExt->DmaEnabler, RIFFA_MIN_SG_BUF_SIZE*((info>>19) & 0xF),
+		// Common buffer creation, not cached. busWidth is 1..RIFFA_MAX_BUS_WIDTH_PARAM
+		// (checked above), so the size is never zero: the analyzer loses that check
+		// in this function and reports C28160 (false positive).
+#pragma warning(suppress: 28160)
+		status = WdfCommonBufferCreate(devExt->DmaEnabler, RIFFA_MIN_SG_BUF_SIZE*busWidth,
 			WDF_NO_OBJECT_ATTRIBUTES, &devExt->Chnl[i].CommonBuffer);
 		if (!NT_SUCCESS(status)) {
 			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -610,7 +616,8 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 		devExt->Chnl[i].CommonBufferBaseLA =
 			WdfCommonBufferGetAlignedLogicalAddress(devExt->Chnl[i].CommonBuffer);
 
-		status = WdfCommonBufferCreate(devExt->DmaEnabler, RIFFA_MIN_SG_BUF_SIZE*((info>>19) & 0xF),
+#pragma warning(suppress: 28160) // false positive, see above
+		status = WdfCommonBufferCreate(devExt->DmaEnabler, RIFFA_MIN_SG_BUF_SIZE*busWidth,
 			WDF_NO_OBJECT_ATTRIBUTES, &devExt->Chnl[RIFFA_MAX_NUM_CHNLS + i].CommonBuffer);
 		if (!NT_SUCCESS(status)) {
 			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
@@ -1202,7 +1209,7 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 			// Send more scatter gather elements.
 			if (intrData[RIFFA_MAX_NUM_CHNLS + chnl].SgRead == TRUE) {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, recv sg buf read\n", devExt->Name, chnl));
+					"riffa: fpga:%s chnl:%u, recv sg buf read\n", devExt->Name, chnl));
 				RiffaProgramScatterGather(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
 			}
 
@@ -1236,7 +1243,7 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 				devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].Last =
 					(intrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast & 0x1);
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, new recv txn (len:%u off:%u last:%d)\n",
+					"riffa: fpga:%s chnl:%u, new recv txn (len:%u off:%u last:%u)\n",
 					devExt->Name, chnl, intrData[RIFFA_MAX_NUM_CHNLS + chnl].Length,
 					intrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast>>1,
 					intrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast & 0x1));
@@ -1259,7 +1266,7 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 			// Send more scatter gather elements.
 			if (intrData[chnl].SgRead == TRUE) {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, send sg buf read\n", devExt->Name, chnl));
+					"riffa: fpga:%s chnl:%u, send sg buf read\n", devExt->Name, chnl));
 				RiffaProgramScatterGather(devExt, chnl);
 			}
 
@@ -1317,7 +1324,7 @@ VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 				// The transaction is complete for the framework (released below)
 				devExt->Chnl[chnl].DmaActive = 0;
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, recv txn done\n", devExt->Name, chnl));
+					"riffa: fpga:%s chnl:%u, recv txn done\n", devExt->Name, chnl));
 
 				// Read the actual transfer length
 				tnfr = RiffaReadTnfrLen(devExt, chnl, &rdStatus);
@@ -1330,7 +1337,7 @@ VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 					// Not complete and not expecting a done signal. Must be an error.
 					// End the transaction early.
 					KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-						"riffa: fpga:%s chnl:%d, recv txn done\n", devExt->Name, chnl));
+						"riffa: fpga:%s chnl:%u, recv txn done\n", devExt->Name, chnl));
 					
 					status = STATUS_TRANSACTION_ABORTED;
 					// Read the actual transfer length
@@ -1342,7 +1349,7 @@ VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 				}
 				else {
 					KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-						"riffa: fpga:%s chnl:%d, recv txn split, registers remapped\n", devExt->Name, chnl));
+						"riffa: fpga:%s chnl:%u, recv txn split, registers remapped\n", devExt->Name, chnl));
 				}
 			}
 }
@@ -1383,7 +1390,7 @@ VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 				if (!NT_SUCCESS(rdStatus))
 					status = rdStatus;
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, send txn done\n", devExt->Name, chnl));
+					"riffa: fpga:%s chnl:%u, send txn done\n", devExt->Name, chnl));
 				RiffaTransactionComplete(devExt, chnl, tnfr, status);
 			}
 			else {
@@ -1395,12 +1402,12 @@ VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
 					if (!NT_SUCCESS(rdStatus))
 						status = rdStatus;
 					KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-						"riffa: fpga:%s chnl:%d, send txn done\n", devExt->Name, chnl));
+						"riffa: fpga:%s chnl:%u, send txn done\n", devExt->Name, chnl));
 					RiffaTransactionComplete(devExt, chnl, tnfr, status);
 				}
 				else {
 					KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-						"riffa: fpga:%s chnl:%d, send txn split, registers remapped\n", devExt->Name, chnl));
+						"riffa: fpga:%s chnl:%u, send txn split, registers remapped\n", devExt->Name, chnl));
 				}
 			}
 }
@@ -1548,7 +1555,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
     PREQUEST_EXTENSION reqExt;
     PRIFFA_FPGA_CHNL_IO io;
 	UINT64 length;
-	PCHAR buf = NULL;
+	PVOID buf = NULL;
 	size_t bufSize;
 	WDFFILEOBJECT fileObject;
 	PMDL mdl;
@@ -1593,13 +1600,13 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	length = (io->Length < (OutputBufferLength>>2) ? io->Length : (OutputBufferLength>>2));
 	if (io->Last > 1) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl send invalid last: %d\n", DevExt->Name, io->Last);
+			"riffa: fpga:%s, ioctl send invalid last: %u\n", DevExt->Name, io->Last);
 		WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
 		return;
 	}
 	if (io->Chnl >= DevExt->NumChnls) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl send invalid channel: %d, device only has %d channel(s)\n",
+			"riffa: fpga:%s, ioctl send invalid channel: %u, device only has %u channel(s)\n",
 			DevExt->Name, io->Chnl, DevExt->NumChnls);
 		WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_DOES_NOT_EXIST, 0);
 		return;
@@ -1643,7 +1650,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	if (DevExt->Chnl[io->Chnl].InUse) {
 		RiffaChnlUnlock(DevExt, io->Chnl);
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl send already in use on channel: %d\n",
+			"riffa: fpga:%s, ioctl send already in use on channel: %u\n",
 			DevExt->Name, io->Chnl);
 		WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_BUSY, 0);
 		return;
@@ -1659,7 +1666,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	DevExt->Chnl[io->Chnl].Timeout = io->Timeout;
 	DevExt->Chnl[io->Chnl].Length = (length<<2);
 	DevExt->Chnl[io->Chnl].SpillAfter = (length<<2);
-	DevExt->Chnl[io->Chnl].Offset = (io->Offset<<2);
+	DevExt->Chnl[io->Chnl].Offset = ((UINT64)io->Offset<<2);
 	DevExt->Chnl[io->Chnl].Last = io->Last;
 	DevExt->Chnl[io->Chnl].Provided = 0;
 	DevExt->Chnl[io->Chnl].ProvidedPrev = 0;
@@ -1714,7 +1721,7 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	PREQUEST_EXTENSION reqExt;
     PRIFFA_FPGA_CHNL_IO io;
 	UINT64 length;
-	PCHAR buf = NULL;
+	PVOID buf = NULL;
 	size_t bufSize;
 	WDFFILEOBJECT fileObject;
 	PMDL mdl;
@@ -1759,7 +1766,7 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	length = (io->Length < (OutputBufferLength>>2) ? io->Length : (OutputBufferLength>>2));
 	if (io->Chnl >= DevExt->NumChnls) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl recv invalid channel: %d, device only has %d channel(s)\n",
+			"riffa: fpga:%s, ioctl recv invalid channel: %u, device only has %u channel(s)\n",
 			DevExt->Name, io->Chnl, DevExt->NumChnls);
 		WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_DOES_NOT_EXIST, 0);
 		return;
@@ -1804,7 +1811,7 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	if (DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].InUse) {
 		RiffaChnlUnlock(DevExt, RIFFA_MAX_NUM_CHNLS + io->Chnl);
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s, ioctl recv already in use on channel: %d\n",
+			"riffa: fpga:%s, ioctl recv already in use on channel: %u\n",
 			DevExt->Name, io->Chnl);
 		WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_BUSY, 0);
 		return;
@@ -1875,7 +1882,7 @@ VOID RiffaIoctlList(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	IN size_t OutputBufferLength, IN size_t InputBufferLength) {
     NTSTATUS status = STATUS_SUCCESS;
     PRIFFA_FPGA_INFO info;
-	PCHAR buf = NULL;
+	PVOID buf = NULL;
 	size_t bufSize;
 	UINT32 i;
 
@@ -1986,7 +1993,7 @@ VOID RiffaIoctlLock(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request)
 	NTSTATUS status = STATUS_INVALID_LOCK_SEQUENCE;
 	fileObject = WdfRequestGetFileObject(Request);
 
-	if (InterlockedCompareExchangePointer(&(DevExt->lockedFile), fileObject, NULL) == NULL)
+	if (InterlockedCompareExchangePointer((PVOID volatile *)&(DevExt->lockedFile), fileObject, NULL) == NULL)
 	{
 		status = STATUS_SUCCESS;
 	}
@@ -2000,7 +2007,7 @@ VOID RiffaIoctlUnlock(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request)
 	NTSTATUS status = STATUS_INVALID_LOCK_SEQUENCE;
 	fileObject = WdfRequestGetFileObject(Request);
 
-	if (InterlockedCompareExchangePointer(&(DevExt->lockedFile), NULL, fileObject) == fileObject)
+	if (InterlockedCompareExchangePointer((PVOID volatile *)&(DevExt->lockedFile), NULL, fileObject) == fileObject)
 	{
 		status = STATUS_SUCCESS;
 	}
@@ -2013,7 +2020,7 @@ VOID RiffaIoctlRequestReload(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request)
 	WDFFILEOBJECT fileObject;
 	fileObject = WdfRequestGetFileObject(Request);
 	NTSTATUS status = STATUS_INVALID_DEVICE_STATE;
-	if (InterlockedCompareExchangePointer(&(DevExt->lockedFile), fileObject, fileObject) == fileObject)
+	if (InterlockedCompareExchangePointer((PVOID volatile *)&(DevExt->lockedFile), fileObject, fileObject) == fileObject)
 	{
 		status = STATUS_DEVICE_BUSY;
 		if (InterlockedCompareExchange(&(DevExt->ReloadRequested), TRUE, FALSE) == FALSE)
@@ -2208,11 +2215,11 @@ VOID RiffaCompleteRequestEx(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 		if (TimedOut) {
 			if (Chnl < RIFFA_MAX_NUM_CHNLS) {
 				DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-					"riffa: fpga:%s chnl:%d, send timed out\n", DevExt->Name, Chnl);
+					"riffa: fpga:%s chnl:%u, send timed out\n", DevExt->Name, Chnl);
 			}
 			else {
 				DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-					"riffa: fpga:%s chnl:%d, recv timed out\n", DevExt->Name,
+					"riffa: fpga:%s chnl:%u, recv timed out\n", DevExt->Name,
 					Chnl - RIFFA_MAX_NUM_CHNLS);
 			}
 		}
@@ -2609,7 +2616,7 @@ NTSTATUS RiffaStartDmaTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
     UINT64 length;
 
 	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-		"riffa: fpga:%s chnl:%d, starting txn (len:%lld, off:%lld, isSend?:%d)\n",
+		"riffa: fpga:%s chnl:%u, starting txn (len:%llu, off:%llu, isSend?:%d)\n",
 		DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS),
 		Length>>2, Offset, DmaDirection == WdfDmaDirectionWriteToDevice);
 
@@ -2620,14 +2627,23 @@ NTSTATUS RiffaStartDmaTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 	// Reduce the length by the offset amount
 	length = MmGetMdlByteCount(DevExt->Chnl[Chnl].Mdl);
 	length = (Length < length ? Length : length);
+	if (length <= Offset) {
+		// Not reached by the current callers; guards against a zero or
+		// negative transfer length
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s chnl:%u, empty DMA transaction\n",
+			DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS));
+		return STATUS_INVALID_PARAMETER;
+	}
 	length = length - Offset;
+	_Analysis_assume_(length != 0);
 
 	// Reuse the DMA Transaction
 	status = WdfDmaTransactionInitialize(DevExt->Chnl[Chnl].DmaTransaction,
 		RiffaEvtProgramDma, DmaDirection, DevExt->Chnl[Chnl].Mdl, vaddr, (size_t)length);
 	if(!NT_SUCCESS(status)) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s chnl:%d, WdfDmaTransactionInitialize failed\n",
+			"riffa: fpga:%s chnl:%u, WdfDmaTransactionInitialize failed\n",
 			DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS));
 		return status;
 	}
@@ -2641,12 +2657,12 @@ NTSTATUS RiffaStartDmaTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 	// Execute the transaction (RiffaEvtProgramDma normally runs inside it, with
 	// the channel lock already held by the caller)
 	status = WdfDmaTransactionExecute(DevExt->Chnl[Chnl].DmaTransaction,
-		(WDFCONTEXT)Chnl);
+		(WDFCONTEXT)(ULONG_PTR)Chnl);
 	if (!NT_SUCCESS(status)) {
 		InterlockedExchange(&DevExt->Chnl[Chnl].DmaActive, 0);
 		InterlockedExchange(&DevExt->Chnl[Chnl].TxnActive, 0);
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-			"riffa: fpga:%s chnl:%d, WdfDmaTransactionExecute failed\n",
+			"riffa: fpga:%s chnl:%u, WdfDmaTransactionExecute failed\n",
 			DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS));
 		WdfDmaTransactionRelease(DevExt->Chnl[Chnl].DmaTransaction);
 		return status;
@@ -2728,7 +2744,7 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 			// Let the device know about the new scatter gather data.
 			if (Chnl < RIFFA_MAX_NUM_CHNLS) {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, sg buf for send txn: %d elements\n",
+					"riffa: fpga:%s chnl:%u, sg buf for send txn: %u elements\n",
 					DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS), i));
 				WRITE_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(Chnl, RIFFA_RX_SG_ADDR_LO_REG), bufAddr.LowPart);
 				WRITE_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(Chnl, RIFFA_RX_SG_ADDR_HI_REG), bufAddr.HighPart);
@@ -2736,7 +2752,7 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 			}
 			else {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, sg buf for recv txn: %d elements\n",
+					"riffa: fpga:%s chnl:%u, sg buf for recv txn: %u elements\n",
 					DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS), i));
 				WRITE_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(Chnl - RIFFA_MAX_NUM_CHNLS, RIFFA_TX_SG_ADDR_LO_REG), bufAddr.LowPart);
 				WRITE_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(Chnl - RIFFA_MAX_NUM_CHNLS, RIFFA_TX_SG_ADDR_HI_REG), bufAddr.HighPart);
@@ -2746,7 +2762,7 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 		else
 		{
 			KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-				"riffa: fpga:%s chnl:%d, sg buf for txn: %d elements, but hardware not present\n",
+				"riffa: fpga:%s chnl:%u, sg buf for txn: %u elements, but hardware not present\n",
 				DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS), i));
 		}
 	}
@@ -2770,17 +2786,17 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 			}
 			if (Chnl < RIFFA_MAX_NUM_CHNLS) {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, splitting send txn\n", DevExt->Name, Chnl));
+					"riffa: fpga:%s chnl:%u, splitting send txn\n", DevExt->Name, Chnl));
 			}
 			else {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-					"riffa: fpga:%s chnl:%d, splitting recv txn\n", DevExt->Name, Chnl - RIFFA_MAX_NUM_CHNLS));
+					"riffa: fpga:%s chnl:%u, splitting recv txn\n", DevExt->Name, Chnl - RIFFA_MAX_NUM_CHNLS));
 			}
 		}
 		else
 		{
 			KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
-				"riffa: fpga:%s chnl:%d, splitting txn, but hardware not present\n",
+				"riffa: fpga:%s chnl:%u, splitting txn, but hardware not present\n",
 				DevExt->Name, (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS)));
 		}
 	}
@@ -2822,8 +2838,6 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
  */
 VOID RiffaTransactionComplete(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 	IN UINT32 Transferred, IN NTSTATUS Status) {
-	WDFREQUEST request;
-	NTSTATUS status;
 
 	// Stop the timer (if set)
 	WdfTimerStop(DevExt->Chnl[Chnl].Timer, FALSE);
@@ -2833,7 +2847,7 @@ VOID RiffaTransactionComplete(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 
 	if (Chnl < RIFFA_MAX_NUM_CHNLS) {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-			"riffa: fpga:%s chnl:%d, words transferred: %lu\n", DevExt->Name, Chnl, Transferred);
+			"riffa: fpga:%s chnl:%u, words transferred: %lu\n", DevExt->Name, Chnl, Transferred);
 
 		// Update the total confirmed data
 		DevExt->Chnl[Chnl].Confirmed = (((UINT64)Transferred)<<2);
@@ -2843,7 +2857,7 @@ VOID RiffaTransactionComplete(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 	}
 	else {
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
-			"riffa: fpga:%s chnl:%d, words transferred: %lu\n", DevExt->Name,
+			"riffa: fpga:%s chnl:%u, words transferred: %lu\n", DevExt->Name,
 			Chnl - RIFFA_MAX_NUM_CHNLS, Transferred);
 
 		// Complete or repeat
@@ -2935,7 +2949,7 @@ BOOLEAN RiffaEvtProgramDma(IN WDFDMATRANSACTION Transaction, IN WDFDEVICE Device
 
     // Initialize variables and structures
     devExt = RiffaGetDeviceContext(Device);
-	chnl = (UINT32)Context;
+	chnl = (UINT32)(ULONG_PTR)Context;
 
 	// Normally called from inside WdfDmaTransactionExecute/DmaCompleted, made by
 	// this thread with the channel lock held. If the framework calls it later

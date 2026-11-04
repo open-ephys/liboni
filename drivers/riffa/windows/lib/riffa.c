@@ -180,11 +180,11 @@ int RIFFACALL fpga_send(fpga_t * fpga, int chnl, void * data, int len,
 		if (GetLastError() == ERROR_OPERATION_ABORTED)
 			printf("Operation timed out or was aborted\n");
 		else
-			printf("Error in send. Chnl: %d, offset: %d, Timeout: %lld, GetOverlappedResult: %d\n", chnl, destoff, timeout, GetLastError());
+			printf("Error in send. Chnl: %d, offset: %d, Timeout: %lld, GetOverlappedResult: %lu\n", chnl, destoff, timeout, GetLastError());
 		return -1000 - wordsReturned;
 	}
 	if (result == RIFFA_IO_START) {
-		printf("Error in DeviceIoControl: %d\n", GetLastError());
+		printf("Error in DeviceIoControl: %lu\n", GetLastError());
 		return -1;
 	}
 	if (result == RIFFA_IO_NOEVENT)
@@ -220,11 +220,11 @@ int inline RIFFACALL fpga_recv_topt(fpga_t * fpga, int chnl, void * data, int le
 				printf("Operation timed out or was aborted\n");
 		}
 		else
-			printf("Error in recv. Chnl: %d, Timeout: %lld, GetOverlappedResult: %d\n", chnl, timeout, GetLastError());
+			printf("Error in recv. Chnl: %d, Timeout: %lld, GetOverlappedResult: %lu\n", chnl, timeout, GetLastError());
 		return -1000 - wordsReturned;
 	}
 	if (result == RIFFA_IO_START) {
-		printf("Error in DeviceIoControl: %d\n", GetLastError());
+		printf("Error in DeviceIoControl: %lu\n", GetLastError());
 		return -1;
 	}
 	if (result == RIFFA_IO_NOEVENT)
@@ -262,11 +262,11 @@ static int riffa_simple_ioctl(fpga_t * fpga, DWORD code, int quietDenied) {
 	result = riffa_ioctl(fpga->dev, code, NULL, 0, NULL, 0, &wordsReturned);
 	if (result == RIFFA_IO_COMPLETE) {
 		if (!quietDenied || GetLastError() != ERROR_ACCESS_DENIED)
-			printf("Error in GetOverlappedResult: %d\n", GetLastError());
+			printf("Error in GetOverlappedResult: %lu\n", GetLastError());
 		return -1;
 	}
 	if (result == RIFFA_IO_START) {
-		printf("Error in DeviceIoControl: %d\n", GetLastError());
+		printf("Error in DeviceIoControl: %lu\n", GetLastError());
 		return -1;
 	}
 	if (result == RIFFA_IO_NOEVENT)
@@ -319,7 +319,7 @@ HANDLE get_device(UINT32 index, BOOLEAN overlapped) {
     devInfo = SetupDiGetClassDevs(&GUID_RIFFA_INTERFACE, NULL, NULL,
     	DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
 	if (devInfo == INVALID_HANDLE_VALUE) {
-        printf("SetupDiGetClassDevs failed, Error: %d\n", GetLastError());
+        printf("SetupDiGetClassDevs failed, Error: %lu\n", GetLastError());
         return INVALID_HANDLE_VALUE;
 	}
 
@@ -331,7 +331,7 @@ HANDLE get_device(UINT32 index, BOOLEAN overlapped) {
     status = SetupDiEnumDeviceInterfaces(devInfo, NULL, (LPGUID)&GUID_RIFFA_INTERFACE,
     	index, &devIntfData);
     if (!status) {
-        printf("SetupDiEnumDeviceInterfaces failed, Error: %d\n", GetLastError());
+        printf("SetupDiEnumDeviceInterfaces failed, Error: %lu\n", GetLastError());
 		SetupDiDestroyDeviceInfoList(devInfo);
         return INVALID_HANDLE_VALUE;
     }
@@ -339,7 +339,7 @@ HANDLE get_device(UINT32 index, BOOLEAN overlapped) {
     // Determine the size required for the devIntfData
     SetupDiGetDeviceInterfaceDetail(devInfo, &devIntfData, NULL, 0, &size, NULL);
     if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
-        printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", GetLastError());
+        printf("SetupDiGetDeviceInterfaceDetail failed, Error: %lu\n", GetLastError());
 		SetupDiDestroyDeviceInfoList(devInfo);
         return INVALID_HANDLE_VALUE;
     }
@@ -356,7 +356,7 @@ HANDLE get_device(UINT32 index, BOOLEAN overlapped) {
     status = SetupDiGetDeviceInterfaceDetail(devInfo, &devIntfData, devIntfDetail,
     	size, NULL, &devInfoData);
     if (!status) {
-        printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", GetLastError());
+        printf("SetupDiGetDeviceInterfaceDetail failed, Error: %lu\n", GetLastError());
         free(devIntfDetail);
 		SetupDiDestroyDeviceInfoList(devInfo);
         return INVALID_HANDLE_VALUE;
@@ -375,7 +375,7 @@ HANDLE get_device(UINT32 index, BOOLEAN overlapped) {
 	dev = CreateFile(devIntfDetail->DevicePath, GENERIC_READ|GENERIC_WRITE,
 		FILE_SHARE_READ | FILE_SHARE_WRITE, &secAttr, OPEN_EXISTING, flags, NULL);
 	if (dev == INVALID_HANDLE_VALUE) {
-		printf("CreateFile failed.  Error:%d\n", GetLastError());
+		printf("CreateFile failed.  Error:%lu\n", GetLastError());
         free(devIntfDetail);
 		SetupDiDestroyDeviceInfoList(devInfo);
 		return INVALID_HANDLE_VALUE;
@@ -407,7 +407,7 @@ DWORD fill_device_info(fpga_info_list * info) {
     	DIGCF_DEVICEINTERFACE | DIGCF_PRESENT);
 	if (devInfo == INVALID_HANDLE_VALUE) {
         err = GetLastError();
-        printf("SetupDiGetClassDevs failed, Error: %d\n", err);
+        printf("SetupDiGetClassDevs failed, Error: %lu\n", err);
         return err;
 	}
 
@@ -423,7 +423,7 @@ DWORD fill_device_info(fpga_info_list * info) {
         SetupDiGetDeviceInterfaceDetail(devInfo, &devIntfData, NULL, 0, &size, NULL);
         err = GetLastError();
         if (err != ERROR_INSUFFICIENT_BUFFER) {
-            printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", err);
+            printf("SetupDiGetDeviceInterfaceDetail failed, Error: %lu\n", err);
 			SetupDiDestroyDeviceInfoList(devInfo);
             return err;
         }
@@ -442,7 +442,7 @@ DWORD fill_device_info(fpga_info_list * info) {
 			size, NULL, &devInfoData);
 		if (!status) {
 			err = GetLastError();
-			printf("SetupDiGetDeviceInterfaceDetail failed, Error: %d\n", err);
+			printf("SetupDiGetDeviceInterfaceDetail failed, Error: %lu\n", err);
 	        free(devIntfDetail);
 			SetupDiDestroyDeviceInfoList(devInfo);
 			return err;
@@ -453,7 +453,7 @@ DWORD fill_device_info(fpga_info_list * info) {
 			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 		if (dev == INVALID_HANDLE_VALUE) {
 			err = GetLastError();
-			printf("CreateFile failed.  Error:%d\n", err);
+			printf("CreateFile failed.  Error:%lu\n", err);
 	        free(devIntfDetail);
 			SetupDiDestroyDeviceInfoList(devInfo);
 			return err;
@@ -464,7 +464,7 @@ DWORD fill_device_info(fpga_info_list * info) {
 			(LPVOID)info, sizeof(*info), &wordsReturned, NULL);
 		if (!status) {
 			err = GetLastError();
-			printf("Error in DeviceIoControl: %d\n", err);
+			printf("Error in DeviceIoControl: %lu\n", err);
 	        CloseHandle(dev);
 	        free(devIntfDetail);
 			SetupDiDestroyDeviceInfoList(devInfo);
