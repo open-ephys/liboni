@@ -86,14 +86,16 @@ MODULE_AUTHOR("Matt Jacobsen, Patrick Lai");
 #define CHNL_FLAG_BUSY 0
 #define RIFFA_RESET_GRACE_MS 100	// reset, wait, reset again when a transfer was active (as Windows)
 
+// User memory of one transfer (send buffer, or the region of one recv
+// transaction), pinned and mapped as a whole until the transfer is over.
 struct sg_mapping {
 	struct page ** pages;
-	struct scatterlist * sgl;
-	enum dma_data_direction direction;
-	int num_sg;
 	unsigned long num_pages;
-	unsigned long long length;
-	unsigned long long overflow;
+	struct sg_table sgt;		// one entry per page
+	int nents;			// entries after dma_map_sg (an IOMMU may merge)
+	enum dma_data_direction direction;
+	struct scatterlist * cur;	// next mapped entry to give to the FPGA
+	int cur_idx;
 };
 
 // Events of one channel direction recorded by the interrupt handler (chnl_dir.ev)
@@ -115,8 +117,7 @@ struct chnl_dir {
 	unsigned int txn_len;
 	void * buf_addr;
 	dma_addr_t buf_hw_addr;
-	struct sg_mapping * sg_map_0;
-	struct sg_mapping * sg_map_1;
+	struct sg_mapping * map;	// mapping of the current transfer/transaction
 };
 
 struct fpga_state {
@@ -541,181 +542,171 @@ static irqreturn_t intrpt_handler(int irq, void *dev_id)
 // FILE OPERATION HANDLERS
 ///////////////////////////////////////////////////////
 
-/**
- * Creates and returns a struct_sg_mapping that holds all the data for the user
- * pages that have been mapped into a scatterlist array. Assumes the user data
- * is 32 bit word aligned. Up to length bytes from the udata pointer will be
- * mapped. After all length bytes are mapped, up to overflow bytes will be
- * mapped using the common spill buffer for the channel. The overflow is used
- * if we run out of space in the supplied udata pointer.
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+#define kvmalloc_array(n, size, flags) kcalloc(n, size, flags)
+#endif
+
+/*
+ * Releases a mapping made by map_user_region: unmaps it, then unpins the pages
+ * (marked dirty when the FPGA wrote them). Only call it when the FPGA can no
+ * longer access the memory (transfer done, or the FPGA reset), or by policy on a
+ * timeout (as Windows, until the per-stream cancel).
  */
-static inline struct sg_mapping * fill_sg_buf(struct fpga_state * sc, int chnl, 
-					void * sg_buf, unsigned long udata, unsigned long long length, 
-					unsigned long long overflow, enum dma_data_direction direction) {
+static void unmap_user_region(struct fpga_state * sc, struct sg_mapping * map)
+{
+	unsigned long i;
+	int dirty;
+
+	if (map == NULL)
+		return;
+	dirty = (map->direction == DMA_FROM_DEVICE);
+	if (map->nents > 0)
+		dma_unmap_sg(&sc->dev->dev, map->sgt.sgl, map->sgt.orig_nents, map->direction);
+	sg_free_table(&map->sgt);
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+	unpin_user_pages_dirty_lock(map->pages, map->num_pages, dirty);
+	#else
+	for (i = 0; i < map->num_pages; ++i) {
+		if (dirty)
+			set_page_dirty_lock(map->pages[i]);
+		put_page(map->pages[i]);
+	}
+	#endif
+	(void)i;
+	kvfree(map->pages);
+	kfree(map);
+}
+
+/*
+ * Pins and maps length bytes of user memory at udata (32 bit word aligned), all
+ * of it or nothing, for a DMA in the given direction (only pages the FPGA writes
+ * are pinned writable). Returns the mapping or an ERR_PTR. Nothing is given to
+ * the FPGA here: fill_sg_list hands the mapping out list by list.
+ */
+static struct sg_mapping * map_user_region(struct fpga_state * sc, int chnl,
+				unsigned long udata, unsigned long long length,
+				enum dma_data_direction direction)
+{
 	const char * dir = (direction == DMA_TO_DEVICE ? "send" : "recv");
-	struct sg_mapping * sg_map;
-	struct page ** pages = NULL;
-	struct scatterlist * sgl = NULL;
+	unsigned int gup = (direction == DMA_FROM_DEVICE ? FOLL_WRITE : 0);
+	struct sg_mapping * map;
 	struct scatterlist * sg;
-	unsigned long num_pages_reqd = 0;
-	long num_pages = 0;
+	unsigned long num_pages;
+	unsigned long long len_rem = length;
 	unsigned int fp_offset;
 	unsigned int len;
-	unsigned int hw_len;
-	dma_addr_t hw_addr;
-	unsigned long long len_rem = length;
-	unsigned long long overflow_rem = overflow;
-	unsigned int * sg_buf_ptr = (unsigned int *)sg_buf;
-	int num_sg = 0;
-	int i;
+	long pinned;
+	unsigned long i;
+	int err;
 
-	// Create the sg_mapping struct.
-	if ((sg_map = (struct sg_mapping *)kmalloc(sizeof(*sg_map), GFP_KERNEL)) == NULL) {
-		printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s could not allocate memory for sg_mapping struct\n", sc->id, chnl, dir);
-		return NULL;
+	num_pages = ((udata + length - 1)>>PAGE_SHIFT) - (udata>>PAGE_SHIFT) + 1;
+	if (num_pages > INT_MAX)
+		return ERR_PTR(-EINVAL);
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (map == NULL)
+		return ERR_PTR(-ENOMEM);
+	map->direction = direction;
+	map->pages = kvmalloc_array(num_pages, sizeof(*map->pages), GFP_KERNEL);
+	if (map->pages == NULL) {
+		err = -ENOMEM;
+		goto err_free;
 	}
 
-	if (length > 0) {
-		// Create the pages array.
-		num_pages_reqd = ((udata + length - 1)>>PAGE_SHIFT) - (udata>>PAGE_SHIFT) + 1;
-		num_pages_reqd = (num_pages_reqd > sc->num_sg ? sc->num_sg : num_pages_reqd);
-		if ((pages = kmalloc(num_pages_reqd * sizeof(*pages), GFP_KERNEL)) == NULL) {
-			printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s could not allocate memory for pages array\n", sc->id, chnl, dir);
-			kfree(sg_map);
-			return NULL;
-		}
+	// Pin the user pages
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+	pinned = pin_user_pages_fast(udata & PAGE_MASK, (int)num_pages, gup, map->pages);
+	#else
+	pinned = get_user_pages_fast(udata & PAGE_MASK, (int)num_pages, gup, map->pages);
+	#endif
+	if (pinned < 0 || (unsigned long)pinned < num_pages) {
+		printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s unable to pin the user buffer (%ld of %lu pages)\n",
+			sc->id, chnl, dir, pinned, num_pages);
+		map->num_pages = (pinned > 0 ? pinned : 0);
+		err = -EFAULT;
+		goto err_unpin;
+	}
+	map->num_pages = num_pages;
 
-		// Page in the user pages.
+	// One scatterlist entry per page
+	if (sg_alloc_table(&map->sgt, num_pages, GFP_KERNEL)) {
+		err = -ENOMEM;
+		goto err_unpin;
+	}
+	fp_offset = (udata & (~PAGE_MASK));
+	for_each_sg(map->sgt.sgl, sg, map->sgt.orig_nents, i) {
+		len = ((fp_offset + len_rem) > PAGE_SIZE ? (PAGE_SIZE - fp_offset) : len_rem);
+		sg_set_page(sg, map->pages[i], len, fp_offset);
+		len_rem -= len;
+		fp_offset = 0;
+	}
 
-		#if LINUX_VERSION_CODE < KERNEL_VERSION(5,8,0)
-		down_read(&current->mm->mmap_sem);
-		#else
-		mmap_read_lock(current->mm);
-		#endif
+	map->nents = dma_map_sg(&sc->dev->dev, map->sgt.sgl, map->sgt.orig_nents, direction);
+	if (map->nents <= 0) {
+		printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s unable to map the user buffer\n", sc->id, chnl, dir);
+		map->nents = 0;
+		sg_free_table(&map->sgt);
+		err = -ENOMEM;
+		goto err_unpin;
+	}
+	map->cur = map->sgt.sgl;
+	map->cur_idx = 0;
+	return map;
 
-		#if LINUX_VERSION_CODE < KERNEL_VERSION(4,6,0)
-		num_pages = get_user_pages(current, current->mm, udata, num_pages_reqd, 1, 0, pages, NULL);
-		#elif LINUX_VERSION_CODE < KERNEL_VERSION(4,9,0)
-		num_pages = get_user_pages(udata, num_pages_reqd, 1, 0, pages, NULL);
-		#elif LINUX_VERSION_CODE < KERNEL_VERSION(6,5,0)
-		num_pages = get_user_pages(udata, num_pages_reqd, FOLL_WRITE, pages, NULL);
-		#else
-		num_pages = get_user_pages(udata, num_pages_reqd, FOLL_WRITE, pages);
-		#endif
+err_unpin:
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+	unpin_user_pages(map->pages, map->num_pages);
+	#else
+	for (i = 0; i < map->num_pages; ++i)
+		put_page(map->pages[i]);
+	#endif
+	kvfree(map->pages);
+err_free:
+	kfree(map);
+	return ERR_PTR(err);
+}
 
-		#if LINUX_VERSION_CODE < KERNEL_VERSION(5,8,0)
-		up_read(&current->mm->mmap_sem);
-		#else
-		mmap_read_unlock(current->mm);
-		#endif
+/*
+ * Writes the next scatter gather list for the FPGA into sg_buf: up to num_sg
+ * elements of the mapping (if any) from where the previous list stopped, then,
+ * once the mapping is all given out, elements of the spill buffer for the
+ * *overflow_rem bytes that do not fit the user buffer. Returns the number of
+ * elements; *user_bytes is set to the user memory they cover.
+ */
+static int fill_sg_list(struct fpga_state * sc, void * sg_buf, struct sg_mapping * map,
+				unsigned long long * overflow_rem, unsigned long long * user_bytes)
+{
+	unsigned int * sg_buf_ptr = (unsigned int *)sg_buf;
+	dma_addr_t hw_addr;
+	unsigned int hw_len;
+	int num_sg = 0;
 
-		if (num_pages <= 0) {
-			printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s unable to pin any pages in memory\n", sc->id, chnl, dir);
-			kfree(pages);
-			kfree(sg_map);
-			return NULL;
-		}
-
-		// Create the scatterlist array.
-		if ((sgl = kcalloc(num_pages, sizeof(*sgl), GFP_KERNEL)) == NULL) {
-			printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s could not allocate memory for scatterlist array\n", sc->id, chnl, dir);
-			for (i = 0; i < num_pages; ++i)
-				#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0)
-				page_cache_release(pages[i]);
-				#else
-				put_page(pages[i]);
-				#endif
-			kfree(pages);
-			kfree(sg_map);
-			return NULL;
-		}
-
-		// Set the scatterlist values
-		fp_offset = (udata & (~PAGE_MASK));
-		sg_init_table(sgl, num_pages);
-		for (i = 0; i < num_pages; ++i) {
-			len = ((fp_offset + len_rem) > PAGE_SIZE ? (PAGE_SIZE - fp_offset) : len_rem);
-			sg_set_page(&sgl[i], pages[i], len, fp_offset);
-			len_rem -= len;
-			fp_offset = 0;
-		}
-
-		// Map the scatterlist values and write to the common buffer area
-		num_sg = dma_map_sg(&sc->dev->dev, sgl, num_pages, direction);
-		for_each_sg(sgl, sg, num_sg, i) {
-			hw_addr = sg_dma_address(sg);
-			hw_len = sg_dma_len(sg);
-			sg_buf_ptr[(i*4)+0] = (hw_addr & 0xFFFFFFFF);
-			sg_buf_ptr[(i*4)+1] = ((hw_addr>>32) & 0xFFFFFFFF);
-			sg_buf_ptr[(i*4)+2] = hw_len>>2; // Words!
-		}
+	*user_bytes = 0;
+	while (map != NULL && map->cur_idx < map->nents && num_sg < sc->num_sg) {
+		hw_addr = sg_dma_address(map->cur);
+		hw_len = sg_dma_len(map->cur);
+		// Layout the FPGA handles on every build (HDL B17, riffa_comm.md 6.1):
+		// only the first element may start off 8 byte alignment, and only the
+		// first and last may have an odd number of words
+		WARN_ON_ONCE(map->cur_idx > 0 && (hw_addr & 7));
+		WARN_ON_ONCE(map->cur_idx > 0 && map->cur_idx < map->nents - 1 && (hw_len & 7));
+		sg_buf_ptr[(num_sg*4)+0] = (hw_addr & 0xFFFFFFFF);
+		sg_buf_ptr[(num_sg*4)+1] = ((hw_addr>>32) & 0xFFFFFFFF);
+		sg_buf_ptr[(num_sg*4)+2] = hw_len>>2; // Words!
+		*user_bytes += hw_len;
+		num_sg++;
+		map->cur = sg_next(map->cur);
+		map->cur_idx++;
 	}
 
 	// Provide scatter gather mappings for overflow data (all in spill common buffer)
-	while (len_rem == 0 && overflow_rem > 0 && num_sg < sc->num_sg) {
+	while ((map == NULL || map->cur_idx >= map->nents) && *overflow_rem > 0 && num_sg < sc->num_sg) {
 		sg_buf_ptr[(num_sg*4)+0] = (sc->spill_buf_hw_addr & 0xFFFFFFFF);
 		sg_buf_ptr[(num_sg*4)+1] = ((sc->spill_buf_hw_addr>>32) & 0xFFFFFFFF);
 		sg_buf_ptr[(num_sg*4)+2] = SPILL_BUF_SIZE>>2; // Words!
 		num_sg++;
-		overflow_rem -= (SPILL_BUF_SIZE > overflow ? overflow : SPILL_BUF_SIZE);
+		*overflow_rem -= (SPILL_BUF_SIZE > *overflow_rem ? *overflow_rem : SPILL_BUF_SIZE);
 	}
-
-	// Populate the number of bytes mapped and other sg data
-	sg_map->direction = direction;
-	sg_map->num_pages = num_pages;
-	sg_map->num_sg = num_sg;
-	sg_map->length = (length - len_rem);
-	sg_map->overflow = (overflow - overflow_rem);
-	sg_map->pages = pages;
-	sg_map->sgl = sgl;
-
-	return sg_map;
-}
-
-/**
- * Frees the scatterlist mappings in the struct sg_mapping pointer and frees all
- * corresponding structs.
- */
-static inline void free_sg_buf(struct fpga_state * sc, struct sg_mapping * sg_map) {
-	int i;
-
-	if (sg_map == NULL)
-		return;
-
-	// Unmap the pages.
-	if (sg_map->sgl != NULL)
-		dma_unmap_sg(&sc->dev->dev, sg_map->sgl, sg_map->num_pages, sg_map->direction);
-
-	// Free the pages (mark dirty if necessary).
-	if (sg_map->pages != NULL) {
-		if (sg_map->direction == DMA_FROM_DEVICE) {
-			for (i = 0; i < sg_map->num_pages; ++i) {
-				if (!PageReserved(sg_map->pages[i]))
-					SetPageDirty(sg_map->pages[i]);
-				#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0)
-				page_cache_release(sg_map->pages[i]);
-				#else
-				put_page(sg_map->pages[i]);
-				#endif
-			}
-		}
-		else {
-			for (i = 0; i < sg_map->num_pages; ++i) {
-				#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0)
-				page_cache_release(sg_map->pages[i]);
-				#else
-				put_page(sg_map->pages[i]);
-				#endif
-			}
-		}
-	}
-
-	// Free the structures.
-	if (sg_map->pages != NULL)
-		kfree(sg_map->pages);
-	if (sg_map->sgl != NULL)
-		kfree(sg_map->sgl);
-	kfree(sg_map);
+	return num_sg;
 }
 
 /*
@@ -729,6 +720,8 @@ static inline long timeout_to_jiffies(unsigned long long timeout)
 		return MAX_SCHEDULE_TIMEOUT;
 	return (long)msecs_to_jiffies(timeout > UINT_MAX - 1 ? UINT_MAX - 1 : (unsigned int)timeout) + 1;
 }
+
+static void reset_fpga(struct fpga_state * sc);
 
 /*
  * Register writes of a transfer happen under its channel-direction lock, only
@@ -794,10 +787,14 @@ static inline int write_send_start(struct fpga_state * sc, int chnl, int gen,
 static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				char  __user * bufp, unsigned int len, unsigned long long timeout)
 {
-	struct sg_mapping * sg_map;
+	struct chnl_dir * d = sc->recv[chnl];
+	struct sg_mapping * map;
 	long tymeouto;
 	long tymeout;
+	int dma_active = 0;	// an SG list was given to the FPGA and no done came yet
 	int nomsg;
+	int num_sg;
+	long err = 0;
 	unsigned int msg_type;
 	unsigned int msg;
 	int last = -1;
@@ -806,6 +803,9 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 	unsigned long long overflow = 0;
 	unsigned long long capacity = (((unsigned long long)len)<<2);
 	unsigned long long recvd = 0;
+	unsigned long long bytes;
+	unsigned long long prev_bytes = 0;	// user bytes of the list before the current one
+	unsigned long long cur_bytes = 0;	// user bytes of the current list
 	unsigned long udata = (unsigned long)bufp;
 	unsigned long max_ptr;
 
@@ -817,36 +817,42 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 	tymeout = timeout_to_jiffies(timeout);
 	tymeouto = tymeout;
 
-	// Initialize the sg_maps
-	sc->recv[chnl]->sg_map_0 = NULL;
-	sc->recv[chnl]->sg_map_1 = NULL;
+	d->map = NULL;
 
 	// Continue until we get a message or timeout.
 	while (1) {
-		while ((nomsg = pop_event(sc->recv[chnl], &msg_type, &msg))) {
-			prepare_to_wait(&sc->recv[chnl]->waitq, &wait, TASK_INTERRUPTIBLE);
+		while ((nomsg = pop_event(d, &msg_type, &msg))) {
+			prepare_to_wait(&d->waitq, &wait, TASK_KILLABLE);
 			// Another check before we schedule.
-			if ((nomsg = pop_event(sc->recv[chnl], &msg_type, &msg)) &&
+			if ((nomsg = pop_event(d, &msg_type, &msg)) &&
 					atomic_read(&sc->reset_gen) == gen)
 				tymeout = schedule_timeout(tymeout);
-			finish_wait(&sc->recv[chnl]->waitq, &wait);
+			finish_wait(&d->waitq, &wait);
 			if (atomic_read(&sc->reset_gen) != gen) {
+				// The reset stopped the FPGA (after the grace period): safe to release
 				printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv aborted by a reset\n", sc->id, chnl);
-				free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-				free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+				unmap_user_region(sc, d->map);
+				d->map = NULL;
 				return -100 - (long)(recvd>>2);
 			}
-			if (signal_pending(current)) {
-				free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-				free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
-				return -ERESTARTSYS;
+			if (fatal_signal_pending(current)) {
+				// Killed (only fatal signals end a transfer): as Windows, a
+				// transfer the FPGA may still be moving is stopped by a reset
+				// (with the grace period) before its memory is released
+				if (dma_active)
+					reset_fpga(sc);
+				unmap_user_region(sc, d->map);
+				d->map = NULL;
+				return -EINTR;
 			}
 			if (!nomsg)
 				break;
 			if (tymeout == 0) {
+				// As Windows until the per-stream cancel: the buffer is released
+				// even if the FPGA is still writing it
 				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv timed out\n", sc->id, chnl);
-				free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-				free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+				unmap_user_region(sc, d->map);
+				d->map = NULL;
 				return -100 - (long)(recvd>>2);
 			}
 		}
@@ -865,6 +871,8 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			length = (((unsigned long long)msg)<<2);
 			recvd = 0;
 			overflow = 0;
+			prev_bytes = 0;
+			cur_bytes = 0;
 			// Check for address overflow
 			max_ptr = (unsigned long)(udata + offset + length - 1);
 			if (max_ptr < udata) {
@@ -886,21 +894,33 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			// Use the recv common buffer to share the scatter gather elements.
 			if (length > 0 || overflow > 0) {
 				udata = udata + offset;
-				sg_map = fill_sg_buf(sc, chnl, sc->recv[chnl]->buf_addr, udata, length, overflow, DMA_FROM_DEVICE);
-				if (sg_map == NULL || sg_map->num_sg == 0)
-					return (long)(recvd>>2);
-				// Update based on the sg_mapping
-				udata += sg_map->length;
-				length -= sg_map->length;
-				overflow -= sg_map->overflow;
-				sc->recv[chnl]->sg_map_1 = sg_map;
+				// Pin and map the whole region of this transaction before
+				// telling the FPGA anything; kept until the done
+				if (length > 0) {
+					map = map_user_region(sc, chnl, udata, length, DMA_FROM_DEVICE);
+					if (IS_ERR(map)) {
+						// The FPGA has the data: let it write all of it
+						// to the spill buffer, then report the error
+						err = PTR_ERR(map);
+						overflow += length;
+						length = 0;
+						map = NULL;
+					}
+					d->map = map;
+				}
+				num_sg = fill_sg_list(sc, d->buf_addr, d->map, &overflow, &bytes);
+				// Update based on the list
+				udata += bytes;
+				length -= bytes;
+				cur_bytes = bytes;
 				// Let FPGA know about the scatter gather buffer.
-				if (write_sg_regs(sc, chnl, 1, gen, sg_map->num_sg)) {
-					free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-					free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+				if (write_sg_regs(sc, chnl, 1, gen, num_sg)) {
+					unmap_user_region(sc, d->map);
+					d->map = NULL;
 					return -100 - (long)(recvd>>2);
 				}
-				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
+				dma_active = 1;
+				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, num_sg);
 			}
 			break;
 
@@ -908,31 +928,24 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			// Ignore if we haven't received offlast/len.
 			if (last == -1)
 				break;
-			// Release the previous scatter gather data.
-			if (sc->recv[chnl]->sg_map_0 != NULL)
-				recvd += sc->recv[chnl]->sg_map_0->length;
-			free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-			sc->recv[chnl]->sg_map_0 = NULL;
+			// The list before the current one is complete (nothing is
+			// released: the FPGA may still be transferring it, B14)
+			recvd += prev_bytes;
+			prev_bytes = 0;
 			// Populate the common buffer with more scatter gather data?
 			if (length > 0 || overflow > 0) {
-				sg_map = fill_sg_buf(sc, chnl, sc->recv[chnl]->buf_addr, udata, length, overflow, DMA_FROM_DEVICE);
-				if (sg_map == NULL || sg_map->num_sg == 0) {
-					free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-					free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
-					return (long)(recvd>>2);
-				}
-				// Update based on the sg_mapping
-				udata += sg_map->length;
-				length -= sg_map->length;
-				overflow -= sg_map->overflow;
-				sc->recv[chnl]->sg_map_0 = sc->recv[chnl]->sg_map_1;
-				sc->recv[chnl]->sg_map_1 = sg_map;
-				if (write_sg_regs(sc, chnl, 1, gen, sg_map->num_sg)) {
-					free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-					free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+				num_sg = fill_sg_list(sc, d->buf_addr, d->map, &overflow, &bytes);
+				// Update based on the list
+				udata += bytes;
+				length -= bytes;
+				prev_bytes = cur_bytes;
+				cur_bytes = bytes;
+				if (write_sg_regs(sc, chnl, 1, gen, num_sg)) {
+					unmap_user_region(sc, d->map);
+					d->map = NULL;
 					return -100 - (long)(recvd>>2);
 				}
-				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
+				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, num_sg);
 			}
 			break;
 
@@ -942,14 +955,14 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				break;
 			// Update with the true value of words transferred.
 			recvd = (((unsigned long long)msg)<<2);
-			// Return if this was the last transaction.
-			free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
-			free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
-			sc->recv[chnl]->sg_map_0 = NULL;
-			sc->recv[chnl]->sg_map_1 = NULL;
+			// The transaction is over: release its memory
+			unmap_user_region(sc, d->map);
+			d->map = NULL;
+			dma_active = 0;
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, received %d words\n", sc->id, chnl, (unsigned int)(recvd>>2));
+			// Return if this was the last transaction.
 			if (last)
-				return (long)(recvd>>2);
+				return err ? err : (long)(recvd>>2);
 			break;
 
 		default: 
@@ -1008,14 +1021,21 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 				const char  __user * bufp, unsigned int len, unsigned int offset,
 				unsigned int last, unsigned long long timeout)
 {
-	struct sg_mapping * sg_map;
+	struct chnl_dir * d = sc->send[chnl];
+	struct sg_mapping * map;
 	long tymeouto;
 	long tymeout;
+	int dma_active = 0;	// an SG list was given to the FPGA and no done came yet
 	int nomsg;
+	int num_sg;
 	unsigned int msg_type;
 	unsigned int msg;
 	unsigned long long sent = 0;
 	unsigned long long length = (((unsigned long long)len)<<2);
+	unsigned long long overflow = 0;
+	unsigned long long bytes;
+	unsigned long long prev_bytes = 0;	// bytes of the list before the current one
+	unsigned long long cur_bytes = 0;	// bytes of the current list
 	unsigned long udata = (unsigned long)bufp;
 
 	int gen = atomic_read(&sc->reset_gen);	// a reset ends this transfer
@@ -1027,62 +1047,76 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 	tymeouto = tymeout;
 
 	// Drop events left from an earlier send (a send announces itself)
-	clear_events(sc->send[chnl]);
+	clear_events(d);
+	d->map = NULL;
 
-	// Initialize the sg_maps
-	sc->send[chnl]->sg_map_0 = NULL;
-	sc->send[chnl]->sg_map_1 = NULL;
+	// Pin and map the whole buffer before telling the FPGA anything: a failure
+	// here leaves the FPGA untouched
+	if (len > 0) {
+		map = map_user_region(sc, chnl, udata, length, DMA_TO_DEVICE);
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+		d->map = map;
+	}
 
 	// Let FPGA know about transfer.
 	DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send (len:%d off:%d last:%d)\n", sc->id, chnl, len, offset, last);
-	if (write_send_start(sc, chnl, gen, offset, last, len))
+	if (write_send_start(sc, chnl, gen, offset, last, len)) {
+		unmap_user_region(sc, d->map);
+		d->map = NULL;
 		return -100;
+	}
 	if (len == 0)
 		return 0;
 
 	// Use the send common buffer to share the scatter gather data
-	sg_map = fill_sg_buf(sc, chnl, sc->send[chnl]->buf_addr, udata, length, 0, DMA_TO_DEVICE);
-	if (sg_map == NULL || sg_map->num_sg == 0)
-		return (long)(sent>>2);
-
-	// Update based on the sg_mapping
-	udata += sg_map->length;
-	length -= sg_map->length;
-	sc->send[chnl]->sg_map_1 = sg_map;
+	num_sg = fill_sg_list(sc, d->buf_addr, d->map, &overflow, &bytes);
+	length -= bytes;
+	cur_bytes = bytes;
 
 	// Let FPGA know about the scatter gather buffer.
-	if (write_sg_regs(sc, chnl, 0, gen, sg_map->num_sg)) {
-		free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+	if (write_sg_regs(sc, chnl, 0, gen, num_sg)) {
+		unmap_user_region(sc, d->map);
+		d->map = NULL;
 		return -100;
 	}
-	DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
+	dma_active = 1;
+	DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf populated, %d sent\n", sc->id, chnl, num_sg);
 
 	// Continue until we get a message or timeout.
 	while (1) {
-		while ((nomsg = pop_event(sc->send[chnl], &msg_type, &msg))) {
-			prepare_to_wait(&sc->send[chnl]->waitq, &wait, TASK_INTERRUPTIBLE);
+		while ((nomsg = pop_event(d, &msg_type, &msg))) {
+			prepare_to_wait(&d->waitq, &wait, TASK_KILLABLE);
 			// Another check before we schedule.
-			if ((nomsg = pop_event(sc->send[chnl], &msg_type, &msg)) &&
+			if ((nomsg = pop_event(d, &msg_type, &msg)) &&
 					atomic_read(&sc->reset_gen) == gen)
 				tymeout = schedule_timeout(tymeout);
-			finish_wait(&sc->send[chnl]->waitq, &wait);
+			finish_wait(&d->waitq, &wait);
 			if (atomic_read(&sc->reset_gen) != gen) {
+				// The reset stopped the FPGA (after the grace period): safe to release
 				printk(KERN_INFO "riffa: fpga:%d chnl:%d, send aborted by a reset\n", sc->id, chnl);
-				free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-				free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+				unmap_user_region(sc, d->map);
+				d->map = NULL;
 				return -100 - (long)(sent>>2);
 			}
-			if (signal_pending(current)) {
-				free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-				free_sg_buf(sc, sc->send[chnl]->sg_map_1);
-				return -ERESTARTSYS;
+			if (fatal_signal_pending(current)) {
+				// Killed (only fatal signals end a transfer): as Windows, a
+				// transfer the FPGA may still be moving is stopped by a reset
+				// (with the grace period) before its memory is released
+				if (dma_active)
+					reset_fpga(sc);
+				unmap_user_region(sc, d->map);
+				d->map = NULL;
+				return -EINTR;
 			}
 			if (!nomsg)
 				break;
 			if (tymeout == 0) {
+				// As Windows until the per-stream cancel: the buffer is released
+				// even if the FPGA is still reading it
 				printk(KERN_ERR "riffa: fpga:%d chnl:%d, send timed out\n", sc->id, chnl);
-				free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-				free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+				unmap_user_region(sc, d->map);
+				d->map = NULL;
 				return -100 - (long)(sent>>2);
 			}
 		}
@@ -1091,30 +1125,22 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 		// Process the message.
 		switch (msg_type) {
 		case EVENT_SG_BUF_READ:
-			// Release the previous scatter gather data?
-			if (sc->send[chnl]->sg_map_0 != NULL)
-				sent += sc->send[chnl]->sg_map_0->length;
-			free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-			sc->send[chnl]->sg_map_0 = NULL;
+			// The list before the current one is complete (nothing is
+			// released: the FPGA may still be reading it, B14)
+			sent += prev_bytes;
+			prev_bytes = 0;
 			// Populate the common buffer with more scatter gather data?
 			if (length > 0) {
-				sg_map = fill_sg_buf(sc, chnl, sc->send[chnl]->buf_addr, udata, length, 0, DMA_TO_DEVICE);
-				if (sg_map == NULL || sg_map->num_sg == 0) {
-					free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-					free_sg_buf(sc, sc->send[chnl]->sg_map_1);
-					return (long)(sent>>2);
-				}
-				// Update based on the sg_mapping
-				udata += sg_map->length;
-				length -= sg_map->length;
-				sc->send[chnl]->sg_map_0 = sc->send[chnl]->sg_map_1;
-				sc->send[chnl]->sg_map_1 = sg_map;
-				if (write_sg_regs(sc, chnl, 0, gen, sg_map->num_sg)) {
-					free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-					free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+				num_sg = fill_sg_list(sc, d->buf_addr, d->map, &overflow, &bytes);
+				length -= bytes;
+				prev_bytes = cur_bytes;
+				cur_bytes = bytes;
+				if (write_sg_regs(sc, chnl, 0, gen, num_sg)) {
+					unmap_user_region(sc, d->map);
+					d->map = NULL;
 					return -100 - (long)(sent>>2);
 				}
-				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
+				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf populated, %d sent\n", sc->id, chnl, num_sg);
 			}
 			break;
 
@@ -1122,8 +1148,8 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 			// Update with the true value of words transferred.
 			sent = (((unsigned long long)msg)<<2);
 			// Return as this is the end of the transaction.
-			free_sg_buf(sc, sc->send[chnl]->sg_map_0);
-			free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+			unmap_user_region(sc, d->map);
+			d->map = NULL;
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, sent %d words\n", sc->id, chnl, (unsigned int)(sent>>2));
 			return (long)(sent>>2);
 			break;
@@ -1232,15 +1258,11 @@ static inline struct fpga_state * fpga_get(long id)
  * before the buffers are released). Then every active transfer returns, as
  * aborted with the words moved so far (the library returns -1000 - words).
  */
-static inline int reset(long id)
+static void reset_fpga(struct fpga_state * sc)
 {
 	int i;
 	int active = 0;
 	unsigned long flags;
-	struct fpga_state * sc;
-
-	if ((sc = fpga_get(id)) == NULL)
-		return -EINVAL;
 
 	mutex_lock(&sc->reset_mutex);
 	// Stop channel register writes: a writer holds its channel lock, so taking
@@ -1284,6 +1306,15 @@ static inline int reset(long id)
 		wake_up(&sc->recv[i]->waitq);
 	}
 	mutex_unlock(&sc->reset_mutex);
+}
+
+static inline int reset(long id)
+{
+	struct fpga_state * sc;
+
+	if ((sc = fpga_get(id)) == NULL)
+		return -EINVAL;
+	reset_fpga(sc);
 	return 0;
 }
 
