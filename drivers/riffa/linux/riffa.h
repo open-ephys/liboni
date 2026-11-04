@@ -82,8 +82,8 @@ void fpga_close(fpga_t * fpga);
  * packets) before timing out. If timeout is zero, this call may block 
  * indefinitely. Multiple threads sending on the same channel may result in 
  * corrupt data or error. This function is thread safe across channels.
- * On success, returns the number of words sent. On error returns a negative 
- * value. 
+ * On success, returns the number of words sent. On timeout returns
+ * -1000 - (words sent before the timeout). On error returns -1.
  */
 int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff, 
 	int last, long long timeout);
@@ -100,10 +100,18 @@ int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff,
  * (between packets) before timing out. If timeout is zero, this call may block 
  * indefinitely. Multiple threads receiving on the same channel may result in 
  * corrupt data or error. This function is thread safe across channels.
- * On success, returns the number of words written to the data array. On error 
- * returns a negative value. 
+ * On success, returns the number of words written to the data array. On
+ * timeout returns -1000 - (words received before the timeout). On error
+ * returns -1.
  */
 int fpga_recv(fpga_t * fpga, int chnl, void * data, int len, long long timeout);
+
+/**
+ * Same as fpga_recv. Exists for compatibility with the Windows library, where
+ * fpga_recv prints a message on timeout and this variant does not.
+ */
+int fpga_recv_noTimeoutMsg(fpga_t * fpga, int chnl, void * data, int len,
+	long long timeout);
 
 /**
  * Resets the state of the FPGA and all transfers across all channels. This is

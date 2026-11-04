@@ -41,6 +41,7 @@
  * History: @mattj: Initial release. Version 2.0.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -81,7 +82,27 @@ void fpga_close(fpga_t * fpga)
 	free(fpga);
 }
 
-int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff, 
+/*
+ * Converts the result of a send/recv ioctl to the library's return values,
+ * the same as the Windows library: words transferred (>= 0), -1000 - words
+ * when the transfer timed out, -1 for any other error.
+ * The driver reports a timeout as -100 - words. The kernel returns small
+ * negative values as errors, so glibc's ioctl() turns -100 - words into -1
+ * with errno = 100 + words; larger word counts arrive unchanged. The errors
+ * the driver and the kernel return on this path are all below 100.
+ */
+static int chnl_io_result(int rc)
+{
+	if (rc >= 0)
+		return rc;
+	if (rc == -1 && errno >= 100)
+		return -1000 - (errno - 100);
+	if (rc <= -100)
+		return -1000 - (-100 - rc);
+	return -1;
+}
+
+int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff,
 	int last, long long timeout)
 {
 	fpga_chnl_io io;
@@ -94,7 +115,7 @@ int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff,
 	io.timeout = timeout;
 	io.data = (char *)data;
 
-	return ioctl(fpga->fd, IOCTL_SEND, &io);
+	return chnl_io_result(ioctl(fpga->fd, IOCTL_SEND, &io));
 }
 
 int fpga_recv(fpga_t * fpga, int chnl, void * data, int len, long long timeout)
@@ -107,7 +128,15 @@ int fpga_recv(fpga_t * fpga, int chnl, void * data, int len, long long timeout)
 	io.timeout = timeout;
 	io.data = (char *)data;
 
-	return ioctl(fpga->fd, IOCTL_RECV, &io);
+	return chnl_io_result(ioctl(fpga->fd, IOCTL_RECV, &io));
+}
+
+int fpga_recv_noTimeoutMsg(fpga_t * fpga, int chnl, void * data, int len,
+	long long timeout)
+{
+	// The Windows library prints a message on timeouts unless this variant is
+	// used; this library never prints one.
+	return fpga_recv(fpga, chnl, data, len, timeout);
 }
 
 void fpga_reset(fpga_t * fpga)
