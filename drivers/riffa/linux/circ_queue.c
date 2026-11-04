@@ -64,12 +64,14 @@ circ_queue * init_circ_queue(int len)
 	q->vals = (unsigned int**) kzalloc(len*sizeof(unsigned int*), GFP_KERNEL);  
 	if (q->vals == NULL) {
 		printk(KERN_ERR "Not enough memory to allocate circ_queue array");
+		kfree(q);
 		return NULL;
 	}
 	for (i = 0; i < len; i++) {
 		q->vals[i] = (unsigned int*) kzalloc(2*sizeof(unsigned int), GFP_KERNEL);
 		if (q->vals[i] == NULL) {
 			printk(KERN_ERR "Not enough memory to allocate circ_queue array position");
+			free_circ_queue(q);	// frees the positions allocated so far (the rest are NULL)
 			return NULL;
 		}
 	}
