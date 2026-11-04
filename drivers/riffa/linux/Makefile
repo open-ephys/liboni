@@ -62,7 +62,7 @@ DRVR_HDR := riffa_driver.h
 DBUGVAL := DBUG
 
 obj-m += $(NAME).o
-$(NAME)-y := riffa_driver.o circ_queue.o
+$(NAME)-y := riffa_driver.o
 
 # Helper functions
 define assert

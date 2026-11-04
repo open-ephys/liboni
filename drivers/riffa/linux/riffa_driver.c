@@ -65,8 +65,8 @@
 #include <asm/uaccess.h>
 #include <asm/div64.h>
 #include <linux/mutex.h>
+#include <linux/delay.h>
 #include "riffa_driver.h"
-#include "circ_queue.h"
 
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_DESCRIPTION("PCIe driver for RIFFA, Linux (2.6.27+)");
@@ -84,6 +84,7 @@ MODULE_AUTHOR("Matt Jacobsen, Patrick Lai");
 #endif
 
 #define CHNL_FLAG_BUSY 0
+#define RIFFA_RESET_GRACE_MS 100	// reset, wait, reset again when a transfer was active (as Windows)
 
 struct sg_mapping {
 	struct page ** pages;
@@ -95,10 +96,23 @@ struct sg_mapping {
 	unsigned long long overflow;
 };
 
+// Events of one channel direction recorded by the interrupt handler (chnl_dir.ev)
+#define EV_SG_BUF_READ	0x1	// the FPGA read the scatter gather list
+#define EV_TXN_DONE	0x2	// transaction done, words in done_len
+#define EV_TXN		0x4	// recv only: new transaction announced, in txn_offlast/txn_len
+#define EV_TXN_LEN	0x8	// recv only: EVENT_TXN_OFFLAST handed out, EVENT_TXN_LEN next
+#define EV_TXN_DONE_LATER 0x10	// recv only: done of the announced transaction (after EV_TXN)
+
 struct chnl_dir {
 	volatile unsigned long flags;
 	wait_queue_head_t waitq;
-	struct circ_queue * msgs;
+	spinlock_t lock;		// protects the fields below (taken in the interrupt handler)
+	int active;			// a send/recv owns this direction
+	unsigned int ev;		// pending EV_* events
+	unsigned int done_len;		// TNFR_LEN read at the done
+	unsigned int done_later_len;	// recv: TNFR_LEN of EV_TXN_DONE_LATER
+	unsigned int txn_offlast;	// recv: announced transaction
+	unsigned int txn_len;
 	void * buf_addr;
 	dma_addr_t buf_hw_addr;
 	struct sg_mapping * sg_map_0;
@@ -112,7 +126,9 @@ struct fpga_state {
 	unsigned long long bar0_addr;
 	unsigned long long bar0_len;
 	unsigned long long bar0_flags;  
-	atomic_t intr_disabled;
+	atomic_t reset_gen;		// incremented by every reset; transfers of an older generation abort
+	struct mutex reset_mutex;	// serializes resets
+	int resetting;			// a reset is running: no channel register writes
 	void * spill_buf_addr;
 	dma_addr_t spill_buf_hw_addr;
 	int num_sg;
@@ -270,6 +286,112 @@ int pcie_capability_write_dword(struct pci_dev *dev, int pos, u32 val)
 // INTERRUPT HANDLER
 ///////////////////////////////////////////////////////
 
+/*
+ * Records an event from the interrupt handler (lock held by the caller). Events
+ * of a direction that has no transfer are stale (late events of a transfer that
+ * already returned) and dropped, except what a recv needs before it starts: the
+ * FPGA announces a transaction (and completes a zero-length one) before the
+ * application calls recv.
+ */
+static inline void record_event(struct fpga_state * sc, int chnl, int is_recv,
+				struct chnl_dir * d, unsigned int ev)
+{
+	if (!d->active && !(is_recv && ev == EV_TXN)) {
+		DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, stale %s event %x dropped\n",
+			sc->id, chnl, is_recv ? "recv" : "send", ev);
+		return;
+	}
+	if (ev == EV_TXN && (d->ev & (EV_TXN | EV_TXN_LEN)))
+		printk_ratelimited(KERN_ERR "riffa: fpga:%d chnl:%d, recv txn announced before the previous one was read, previous dropped\n",
+			sc->id, chnl);
+	d->ev |= ev;
+}
+
+/*
+ * Records a done (lock held by the caller). A recv done that arrives while an
+ * announced transaction is still unread belongs to that transaction: it is
+ * handed out after it (the FPGA completes zero-length transactions by itself).
+ */
+static inline void record_done(struct fpga_state * sc, int chnl, int is_recv,
+				struct chnl_dir * d, unsigned int len)
+{
+	if (is_recv && (d->ev & (EV_TXN | EV_TXN_LEN))) {
+		d->done_later_len = len;
+		d->ev |= EV_TXN_DONE_LATER;
+		return;
+	}
+	d->done_len = len;
+	record_event(sc, chnl, is_recv, d, EV_TXN_DONE);
+}
+
+/*
+ * Hands out the next pending event of a direction, in the order the hardware
+ * produces them within one interrupt (SG read, done, new transaction; a recv
+ * transaction as EVENT_TXN_OFFLAST then EVENT_TXN_LEN, then its done if it
+ * already arrived). Returns 0 and sets type and val, or 1 if no event is
+ * pending.
+ */
+static inline int pop_event(struct chnl_dir * d, unsigned int * type, unsigned int * val)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	spin_lock_irqsave(&d->lock, flags);
+	if (d->ev & EV_SG_BUF_READ) {
+		d->ev &= ~EV_SG_BUF_READ;
+		*type = EVENT_SG_BUF_READ;
+		*val = 0;
+	} else if (d->ev & EV_TXN_DONE) {
+		d->ev &= ~EV_TXN_DONE;
+		*type = EVENT_TXN_DONE;
+		*val = d->done_len;
+	} else if (d->ev & EV_TXN) {
+		d->ev = (d->ev & ~EV_TXN) | EV_TXN_LEN;
+		*type = EVENT_TXN_OFFLAST;
+		*val = d->txn_offlast;
+	} else if (d->ev & EV_TXN_LEN) {
+		d->ev &= ~EV_TXN_LEN;
+		*type = EVENT_TXN_LEN;
+		*val = d->txn_len;
+	} else if (d->ev & EV_TXN_DONE_LATER) {
+		d->ev &= ~EV_TXN_DONE_LATER;
+		*type = EVENT_TXN_DONE;
+		*val = d->done_later_len;
+	} else {
+		ret = 1;
+	}
+	spin_unlock_irqrestore(&d->lock, flags);
+	return ret;
+}
+
+/*
+ * Marks a direction owned (active = 1) or released (active = 0) by a send/recv.
+ * On release, the pending SG read / done events of its transfer are dropped (an
+ * announced recv transaction and its done are kept for the next recv).
+ */
+static inline void set_active(struct chnl_dir * d, int active)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->lock, flags);
+	d->active = active;
+	if (!active)
+		d->ev &= ~(EV_SG_BUF_READ | EV_TXN_DONE);
+	spin_unlock_irqrestore(&d->lock, flags);
+}
+
+/*
+ * Drops every pending event of a direction.
+ */
+static inline void clear_events(struct chnl_dir * d)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->lock, flags);
+	d->ev = 0;
+	spin_unlock_irqrestore(&d->lock, flags);
+}
+
 /**
  * Reads the interrupt vector and processes it. If processing VECT0, off will
  * be 0. If processing VECT1, off will be 6.
@@ -313,9 +435,9 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 		if (vect & (1<<((5*i)+1))) { 
 			recv = 1; 
 			// Keep track so the thread can handle this.
-			if (push_circ_queue(sc->recv[chnl]->msgs, EVENT_SG_BUF_READ, 0)) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv sg buf read msg queue full\n", sc->id, chnl);
-			}
+			spin_lock(&sc->recv[chnl]->lock);
+			record_event(sc, chnl, 1, sc->recv[chnl], EV_SG_BUF_READ);
+			spin_unlock(&sc->recv[chnl]->lock);
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf read\n", sc->id, chnl);
 		}
 
@@ -325,9 +447,9 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 			// Read the transferred amount.
 			len = read_reg(sc, CHNL_REG(chnl, TX_TNFR_LEN_REG_OFF));
 			// Notify the thread.
-			if (push_circ_queue(sc->recv[chnl]->msgs, EVENT_TXN_DONE, len)) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv txn done msg queue full\n", sc->id, chnl);
-			}
+			spin_lock(&sc->recv[chnl]->lock);
+			record_done(sc, chnl, 1, sc->recv[chnl], len);
+			spin_unlock(&sc->recv[chnl]->lock);
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv txn done\n", sc->id, chnl);
 		}
 
@@ -338,12 +460,11 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 			offlast = read_reg(sc, CHNL_REG(chnl, TX_OFFLAST_REG_OFF));
 			len = read_reg(sc, CHNL_REG(chnl, TX_LEN_REG_OFF));
 			// Keep track of this transaction
-			if (push_circ_queue(sc->recv[chnl]->msgs, EVENT_TXN_OFFLAST, offlast)) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv txn offlast msg queue full\n", sc->id, chnl);
-			}
-			if (push_circ_queue(sc->recv[chnl]->msgs, EVENT_TXN_LEN, len)) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv txn len msg queue full\n", sc->id, chnl);
-			}
+			spin_lock(&sc->recv[chnl]->lock);
+			sc->recv[chnl]->txn_offlast = offlast;
+			sc->recv[chnl]->txn_len = len;
+			record_event(sc, chnl, 1, sc->recv[chnl], EV_TXN);
+			spin_unlock(&sc->recv[chnl]->lock);
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv txn (len:%d off:%d last:%d)\n", sc->id, chnl, len, (offlast>>1), (offlast & 0x1));
 		}
 
@@ -351,9 +472,9 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 		if (vect & (1<<((5*i)+3))) { 
 			send = 1; 
 			// Keep track so the thread can handle this.
-			if (push_circ_queue(sc->send[chnl]->msgs, EVENT_SG_BUF_READ, 0)) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, send sg buf read msg queue full\n", sc->id, chnl);
-			}
+			spin_lock(&sc->send[chnl]->lock);
+			record_event(sc, chnl, 0, sc->send[chnl], EV_SG_BUF_READ);
+			spin_unlock(&sc->send[chnl]->lock);
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf read\n", sc->id, chnl);
 		}
 
@@ -363,9 +484,9 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 			// Read the transferred amount.
 			len = read_reg(sc, CHNL_REG(chnl, RX_TNFR_LEN_REG_OFF));
 			// Notify the thread.
-			if (push_circ_queue(sc->send[chnl]->msgs, EVENT_TXN_DONE, len)) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, send txn done msg queue full\n", sc->id, chnl);
-			}
+			spin_lock(&sc->send[chnl]->lock);
+			record_done(sc, chnl, 0, sc->send[chnl], len);
+			spin_unlock(&sc->send[chnl]->lock);
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send txn done\n", sc->id, chnl);
 		}
 
@@ -397,11 +518,14 @@ static irqreturn_t intrpt_handler(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 
-	if (!atomic_read(&sc->intr_disabled)) {
-		// Read the interrupt vector(s):
+	{
+		// Read the interrupt vector(s) (a reset keeps this handler out with disable_irq):
 		vect0 = read_reg(sc, IRQ_REG0_OFF);
 		if (sc->num_chnls > 6)
 			vect1 = read_reg(sc, IRQ_REG1_OFF);
+		// All-ones: the device is gone or inside a reset; nothing to process
+		if (vect0 == 0xFFFFFFFF || vect1 == 0xFFFFFFFF)
+			return IRQ_HANDLED;
 
 		// Process the vector(s)
 		process_intr_vector(sc, 0, vect0);
@@ -606,6 +730,58 @@ static inline long timeout_to_jiffies(unsigned long long timeout)
 	return (long)msecs_to_jiffies(timeout > UINT_MAX - 1 ? UINT_MAX - 1 : (unsigned int)timeout) + 1;
 }
 
+/*
+ * Register writes of a transfer happen under its channel-direction lock, only
+ * while no reset is running and the transfer's generation is current (a reset
+ * makes the FPGA forget the transfer; writing after it would start a new one,
+ * and writing during the INFO read is lost). Returns 0 if written, -1 if the
+ * transfer was aborted by a reset (the caller returns as aborted).
+ */
+static inline int write_sg_regs(struct fpga_state * sc, int chnl, int is_recv,
+				int gen, int num_sg)
+{
+	struct chnl_dir * d = is_recv ? sc->recv[chnl] : sc->send[chnl];
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->lock, flags);
+	if (READ_ONCE(sc->resetting) || atomic_read(&sc->reset_gen) != gen) {
+		spin_unlock_irqrestore(&d->lock, flags);
+		return -1;
+	}
+	if (is_recv) {
+		write_reg(sc, CHNL_REG(chnl, TX_SG_ADDR_LO_REG_OFF), (d->buf_hw_addr & 0xFFFFFFFF));
+		write_reg(sc, CHNL_REG(chnl, TX_SG_ADDR_HI_REG_OFF), ((d->buf_hw_addr>>32) & 0xFFFFFFFF));
+		write_reg(sc, CHNL_REG(chnl, TX_SG_LEN_REG_OFF), 4 * num_sg);
+	} else {
+		write_reg(sc, CHNL_REG(chnl, RX_SG_ADDR_LO_REG_OFF), (d->buf_hw_addr & 0xFFFFFFFF));
+		write_reg(sc, CHNL_REG(chnl, RX_SG_ADDR_HI_REG_OFF), ((d->buf_hw_addr>>32) & 0xFFFFFFFF));
+		write_reg(sc, CHNL_REG(chnl, RX_SG_LEN_REG_OFF), 4 * num_sg);
+	}
+	spin_unlock_irqrestore(&d->lock, flags);
+	return 0;
+}
+
+/*
+ * Announces a send (offset/last, then length) under the same rules as
+ * write_sg_regs. Returns 0 if written, -1 if aborted by a reset.
+ */
+static inline int write_send_start(struct fpga_state * sc, int chnl, int gen,
+				unsigned int offset, unsigned int last, unsigned int len)
+{
+	struct chnl_dir * d = sc->send[chnl];
+	unsigned long flags;
+
+	spin_lock_irqsave(&d->lock, flags);
+	if (READ_ONCE(sc->resetting) || atomic_read(&sc->reset_gen) != gen) {
+		spin_unlock_irqrestore(&d->lock, flags);
+		return -1;
+	}
+	write_reg(sc, CHNL_REG(chnl, RX_OFFLAST_REG_OFF), ((offset<<1) | last));
+	write_reg(sc, CHNL_REG(chnl, RX_LEN_REG_OFF), len);
+	spin_unlock_irqrestore(&d->lock, flags);
+	return 0;
+}
+
 /**
  * Reads data from the FPGA. Will block until all the data is received from the
  * FPGA unless timeout is non-zero. If timeout is non-zero, the function will 
@@ -633,6 +809,8 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 	unsigned long udata = (unsigned long)bufp;
 	unsigned long max_ptr;
 
+	int gen = atomic_read(&sc->reset_gen);	// a reset ends this transfer
+
 	DEFINE_WAIT(wait);
 
 	// Convert timeout to jiffies.
@@ -645,12 +823,19 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 
 	// Continue until we get a message or timeout.
 	while (1) {
-		while ((nomsg = pop_circ_queue(sc->recv[chnl]->msgs, &msg_type, &msg))) {
+		while ((nomsg = pop_event(sc->recv[chnl], &msg_type, &msg))) {
 			prepare_to_wait(&sc->recv[chnl]->waitq, &wait, TASK_INTERRUPTIBLE);
 			// Another check before we schedule.
-			if ((nomsg = pop_circ_queue(sc->recv[chnl]->msgs, &msg_type, &msg)))
+			if ((nomsg = pop_event(sc->recv[chnl], &msg_type, &msg)) &&
+					atomic_read(&sc->reset_gen) == gen)
 				tymeout = schedule_timeout(tymeout);
 			finish_wait(&sc->recv[chnl]->waitq, &wait);
+			if (atomic_read(&sc->reset_gen) != gen) {
+				printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv aborted by a reset\n", sc->id, chnl);
+				free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
+				free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+				return -100 - (long)(recvd>>2);
+			}
 			if (signal_pending(current)) {
 				free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
 				free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
@@ -710,9 +895,11 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				overflow -= sg_map->overflow;
 				sc->recv[chnl]->sg_map_1 = sg_map;
 				// Let FPGA know about the scatter gather buffer.
-				write_reg(sc, CHNL_REG(chnl, TX_SG_ADDR_LO_REG_OFF), (sc->recv[chnl]->buf_hw_addr & 0xFFFFFFFF));
-				write_reg(sc, CHNL_REG(chnl, TX_SG_ADDR_HI_REG_OFF), ((sc->recv[chnl]->buf_hw_addr>>32) & 0xFFFFFFFF));
-				write_reg(sc, CHNL_REG(chnl, TX_SG_LEN_REG_OFF), 4 * sg_map->num_sg);
+				if (write_sg_regs(sc, chnl, 1, gen, sg_map->num_sg)) {
+					free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
+					free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+					return -100 - (long)(recvd>>2);
+				}
 				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
 			}
 			break;
@@ -740,9 +927,11 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				overflow -= sg_map->overflow;
 				sc->recv[chnl]->sg_map_0 = sc->recv[chnl]->sg_map_1;
 				sc->recv[chnl]->sg_map_1 = sg_map;
-				write_reg(sc, CHNL_REG(chnl, TX_SG_ADDR_LO_REG_OFF), (sc->recv[chnl]->buf_hw_addr & 0xFFFFFFFF));
-				write_reg(sc, CHNL_REG(chnl, TX_SG_ADDR_HI_REG_OFF), ((sc->recv[chnl]->buf_hw_addr>>32) & 0xFFFFFFFF));
-				write_reg(sc, CHNL_REG(chnl, TX_SG_LEN_REG_OFF), 4 * sg_map->num_sg);
+				if (write_sg_regs(sc, chnl, 1, gen, sg_map->num_sg)) {
+					free_sg_buf(sc, sc->recv[chnl]->sg_map_0);
+					free_sg_buf(sc, sc->recv[chnl]->sg_map_1);
+					return -100 - (long)(recvd>>2);
+				}
 				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
 			}
 			break;
@@ -793,9 +982,11 @@ static inline long chnl_recv_wrapcheck(struct fpga_state * sc, int chnl,
 		printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv conflict between threads!\n", sc->id, chnl);
 		return -EBUSY;
 	}
+	set_active(sc->recv[chnl], 1);
 
 	ret = chnl_recv(sc, chnl, bufp, len, timeout);
 
+	set_active(sc->recv[chnl], 0);
 	// Clear the busy flag
 	clear_bit(CHNL_FLAG_BUSY, &sc->recv[chnl]->flags);
 
@@ -827,14 +1018,16 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 	unsigned long long length = (((unsigned long long)len)<<2);
 	unsigned long udata = (unsigned long)bufp;
 
+	int gen = atomic_read(&sc->reset_gen);	// a reset ends this transfer
+
 	DEFINE_WAIT(wait);
 
 	// Convert timeout to jiffies.
 	tymeout = timeout_to_jiffies(timeout);
 	tymeouto = tymeout;
 
-	// Clear the message queue.
-	while (!pop_circ_queue(sc->send[chnl]->msgs, &msg_type, &msg));
+	// Drop events left from an earlier send (a send announces itself)
+	clear_events(sc->send[chnl]);
 
 	// Initialize the sg_maps
 	sc->send[chnl]->sg_map_0 = NULL;
@@ -842,8 +1035,8 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 
 	// Let FPGA know about transfer.
 	DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send (len:%d off:%d last:%d)\n", sc->id, chnl, len, offset, last);
-	write_reg(sc, CHNL_REG(chnl, RX_OFFLAST_REG_OFF), ((offset<<1) | last));
-	write_reg(sc, CHNL_REG(chnl, RX_LEN_REG_OFF), len);
+	if (write_send_start(sc, chnl, gen, offset, last, len))
+		return -100;
 	if (len == 0)
 		return 0;
 
@@ -858,19 +1051,27 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 	sc->send[chnl]->sg_map_1 = sg_map;
 
 	// Let FPGA know about the scatter gather buffer.
-	write_reg(sc, CHNL_REG(chnl, RX_SG_ADDR_LO_REG_OFF), (sc->send[chnl]->buf_hw_addr & 0xFFFFFFFF));
-	write_reg(sc, CHNL_REG(chnl, RX_SG_ADDR_HI_REG_OFF), ((sc->send[chnl]->buf_hw_addr>>32) & 0xFFFFFFFF));
-	write_reg(sc, CHNL_REG(chnl, RX_SG_LEN_REG_OFF), 4 * sg_map->num_sg);
+	if (write_sg_regs(sc, chnl, 0, gen, sg_map->num_sg)) {
+		free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+		return -100;
+	}
 	DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
 
 	// Continue until we get a message or timeout.
 	while (1) {
-		while ((nomsg = pop_circ_queue(sc->send[chnl]->msgs, &msg_type, &msg))) {
+		while ((nomsg = pop_event(sc->send[chnl], &msg_type, &msg))) {
 			prepare_to_wait(&sc->send[chnl]->waitq, &wait, TASK_INTERRUPTIBLE);
 			// Another check before we schedule.
-			if ((nomsg = pop_circ_queue(sc->send[chnl]->msgs, &msg_type, &msg)))
+			if ((nomsg = pop_event(sc->send[chnl], &msg_type, &msg)) &&
+					atomic_read(&sc->reset_gen) == gen)
 				tymeout = schedule_timeout(tymeout);
 			finish_wait(&sc->send[chnl]->waitq, &wait);
+			if (atomic_read(&sc->reset_gen) != gen) {
+				printk(KERN_INFO "riffa: fpga:%d chnl:%d, send aborted by a reset\n", sc->id, chnl);
+				free_sg_buf(sc, sc->send[chnl]->sg_map_0);
+				free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+				return -100 - (long)(sent>>2);
+			}
 			if (signal_pending(current)) {
 				free_sg_buf(sc, sc->send[chnl]->sg_map_0);
 				free_sg_buf(sc, sc->send[chnl]->sg_map_1);
@@ -908,9 +1109,11 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 				length -= sg_map->length;
 				sc->send[chnl]->sg_map_0 = sc->send[chnl]->sg_map_1;
 				sc->send[chnl]->sg_map_1 = sg_map;
-				write_reg(sc, CHNL_REG(chnl, RX_SG_ADDR_LO_REG_OFF), (sc->send[chnl]->buf_hw_addr & 0xFFFFFFFF));
-				write_reg(sc, CHNL_REG(chnl, RX_SG_ADDR_HI_REG_OFF), ((sc->send[chnl]->buf_hw_addr>>32) & 0xFFFFFFFF));
-				write_reg(sc, CHNL_REG(chnl, RX_SG_LEN_REG_OFF), 4 * sg_map->num_sg);
+				if (write_sg_regs(sc, chnl, 0, gen, sg_map->num_sg)) {
+					free_sg_buf(sc, sc->send[chnl]->sg_map_0);
+					free_sg_buf(sc, sc->send[chnl]->sg_map_1);
+					return -100 - (long)(sent>>2);
+				}
 				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, send sg buf populated, %d sent\n", sc->id, chnl, sg_map->num_sg);
 			}
 			break;
@@ -963,9 +1166,11 @@ static inline long chnl_send_wrapcheck(struct fpga_state * sc, int chnl,
 		printk(KERN_ERR "riffa: fpga:%d chnl:%d, send conflict between threads!\n", sc->id, chnl);
 		return -EBUSY;
 	}
+	set_active(sc->send[chnl], 1);
 
 	ret = chnl_send(sc, chnl, bufp, len, offset, last, timeout);
 
+	set_active(sc->send[chnl], 0);
 	// Clear the busy flag
 	clear_bit(CHNL_FLAG_BUSY, &sc->send[chnl]->flags);
 
@@ -1021,33 +1226,64 @@ static inline struct fpga_state * fpga_get(long id)
  * Resets the driver for the specified FPGA. The fpga_state struct for all 
  * channels will be reset as will the FPGA itself. Returns 0, or -EINVAL if
  * the id is not valid.
+ * Exclusive: the interrupt handler is kept out (reading INFO resets the core,
+ * and register reads during it return all-ones). If a transfer was active, the
+ * FPGA is reset again after a grace period (writes already in flight land
+ * before the buffers are released). Then every active transfer returns, as
+ * aborted with the words moved so far (the library returns -1000 - words).
  */
 static inline int reset(long id)
 {
 	int i;
-	unsigned int dummy0;
-	unsigned int dummy1;
+	int active = 0;
+	unsigned long flags;
 	struct fpga_state * sc;
 
 	if ((sc = fpga_get(id)) == NULL)
 		return -EINVAL;
 
-	// Disable interrupts
-	atomic_set(&sc->intr_disabled, 1);
+	mutex_lock(&sc->reset_mutex);
+	// Stop channel register writes: a writer holds its channel lock, so taking
+	// every lock once waits for the ones in progress
+	WRITE_ONCE(sc->resetting, 1);
+	for (i = 0; i < sc->num_chnls; ++i) {
+		spin_lock_irqsave(&sc->send[i]->lock, flags);
+		active |= sc->send[i]->active;
+		spin_unlock_irqrestore(&sc->send[i]->lock, flags);
+		spin_lock_irqsave(&sc->recv[i]->lock, flags);
+		active |= sc->recv[i]->active;
+		spin_unlock_irqrestore(&sc->recv[i]->lock, flags);
+	}
+
+	// Keep the interrupt handler out (waits for one running on another CPU)
+	disable_irq(sc->irq);
 	// Reset the FPGA
 	read_reg(sc, INFO_REG_OFF);
+	if (active) {
+		msleep(RIFFA_RESET_GRACE_MS);
+		read_reg(sc, INFO_REG_OFF);
+	}
 
-	// Reset all the channels
+	// Reset all the channels: drop pending events, end the current generation
 	for (i = 0; i < sc->num_chnls; ++i) {
-		while (!pop_circ_queue(sc->send[i]->msgs, &dummy0, &dummy1));
-		while (!pop_circ_queue(sc->recv[i]->msgs, &dummy0, &dummy1));
+		spin_lock_irqsave(&sc->send[i]->lock, flags);
+		sc->send[i]->ev = 0;
+		spin_unlock_irqrestore(&sc->send[i]->lock, flags);
+		spin_lock_irqsave(&sc->recv[i]->lock, flags);
+		sc->recv[i]->ev = 0;
+		spin_unlock_irqrestore(&sc->recv[i]->lock, flags);
+	}
+	atomic_inc(&sc->reset_gen);
+	WRITE_ONCE(sc->resetting, 0);
+	enable_irq(sc->irq);
+
+	// Wake the transfers: they see the new generation and return (each clears
+	// its own BUSY flag, so a channel is never entered twice)
+	for (i = 0; i < sc->num_chnls; ++i) {
 		wake_up(&sc->send[i]->waitq);
 		wake_up(&sc->recv[i]->waitq);
-		clear_bit(CHNL_FLAG_BUSY, &sc->send[i]->flags);
-		clear_bit(CHNL_FLAG_BUSY, &sc->recv[i]->flags);
 	}
-	// Enable interrupts
-	atomic_set(&sc->intr_disabled, 0);
+	mutex_unlock(&sc->reset_mutex);
 	return 0;
 }
 
@@ -1223,14 +1459,10 @@ static inline int __devinit allocate_chnls(struct pci_dev *dev, struct fpga_stat
 			return i;
 		sc->recv[i]->flags = 0;
 		init_waitqueue_head(&sc->recv[i]->waitq);
-		if ((sc->recv[i]->msgs = init_circ_queue(5)) == NULL) {
-			kfree(sc->recv[i]);
-			return i;
-		}
+		spin_lock_init(&sc->recv[i]->lock);
 		sc->recv[i]->buf_addr = pci_alloc_consistent(dev, sc->sg_buf_size, &hw_addr);
 		sc->recv[i]->buf_hw_addr = hw_addr;
 		if (sc->recv[i]->buf_addr == NULL) {
-			free_circ_queue(sc->recv[i]->msgs);
 			kfree(sc->recv[i]);
 			return i;
 		}
@@ -1240,28 +1472,18 @@ static inline int __devinit allocate_chnls(struct pci_dev *dev, struct fpga_stat
 		if (sc->send[i] == NULL) {
 			pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr, 
 					(dma_addr_t)sc->recv[i]->buf_hw_addr);
-			free_circ_queue(sc->recv[i]->msgs);
 			kfree(sc->recv[i]);
 			return i;
 		}
 		sc->send[i]->flags = 0;
 		init_waitqueue_head(&sc->send[i]->waitq);
-		if ((sc->send[i]->msgs = init_circ_queue(4)) == NULL) {
-			kfree(sc->send[i]);
-			pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr, 
-					(dma_addr_t)sc->recv[i]->buf_hw_addr);
-			free_circ_queue(sc->recv[i]->msgs);
-			kfree(sc->recv[i]);
-			return i;
-		}
+		spin_lock_init(&sc->send[i]->lock);
 		sc->send[i]->buf_addr = pci_alloc_consistent(dev, sc->sg_buf_size, &hw_addr);
 		sc->send[i]->buf_hw_addr = hw_addr;
 		if (sc->send[i]->buf_addr == NULL) {
-			free_circ_queue(sc->send[i]->msgs);
 			kfree(sc->send[i]);
 			pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr, 
 					(dma_addr_t)sc->recv[i]->buf_hw_addr);
-			free_circ_queue(sc->recv[i]->msgs);
 			kfree(sc->recv[i]);
 			return i;
 		}
@@ -1282,8 +1504,6 @@ static void free_chnls(struct pci_dev *dev, struct fpga_state * sc)
 				(dma_addr_t)sc->send[i]->buf_hw_addr);
 		pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr, 
 				(dma_addr_t)sc->recv[i]->buf_hw_addr);
-		free_circ_queue(sc->send[i]->msgs);
-		free_circ_queue(sc->recv[i]->msgs);
 		kfree(sc->send[i]);
 		kfree(sc->recv[i]);
 	}
@@ -1334,7 +1554,8 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 		error = -ENOMEM;
 		goto err_disable;
 	}
-	atomic_set(&sc->intr_disabled, 0);
+	atomic_set(&sc->reset_gen, 0);
+	mutex_init(&sc->reset_mutex);
 	sc->lockedFile = NULL;
 	mutex_init(&(sc->lock));
 	snprintf(sc->name, sizeof(sc->name), "%s%d", pci_name(dev), 0);
