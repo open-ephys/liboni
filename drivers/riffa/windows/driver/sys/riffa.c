@@ -2875,6 +2875,11 @@ VOID RiffaTransactionComplete(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 			DevExt->Chnl[Chnl].ProvidedPrev = 0;
 			DevExt->Chnl[Chnl].Provided = 0;
 
+			// The timeout also covers the wait for the next transaction (the
+			// timer was stopped above), as it does for the first one in
+			// RiffaIoctlRecv: the FPGA may never announce another.
+			RiffaStartTimer(DevExt, Chnl);
+
 			// Stay in the kernel and start another receive DMA transaction.
 			// If an interrupt with transaction info has already been received,
 			// start the transaction. If not, set the "ready" bit.
