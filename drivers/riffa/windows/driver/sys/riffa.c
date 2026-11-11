@@ -560,6 +560,18 @@ NTSTATUS RiffaEvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Resources,
 		return STATUS_DEVICE_CONFIGURATION_ERROR;
 	}
 
+	// Capabilities, on FPGAs that announce them (never read on the others: there
+	// it is not a readable register). Nothing else accesses the device yet.
+	devExt->Capabilities = 0;
+	if (info & RIFFA_INFO_HAS_CAPS) {
+		devExt->Capabilities = READ_REGISTER_ULONG(devExt->Bar0 + RIFFA_CAPS_REG);
+		if (devExt->Capabilities == 0xFFFFFFFF)
+			devExt->Capabilities = 0;
+	}
+	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
+		"riffa: capabilities: 0x%08X, transfer cancel: %s\n", devExt->Capabilities,
+		(devExt->Capabilities & RIFFA_CAP_CANCEL) ? "yes" : "no");
+
 	// The per-channel objects below and the spill buffer (created last) live
 	// as long as the device. A stop/start without removal (resource rebalance)
 	// calls this again: keep them. Any new bitstream comes with a new device
@@ -811,7 +823,7 @@ VOID RiffaEvtDeviceSurpriseRemoval(IN WDFDEVICE Device) {
 	// ReleaseHardware (it can even run after BAR0 is unmapped), so it does no
 	// register access: mark the hardware absent, then free all pending requests.
 	RiffaMarkHardwareAbsent(devExt);
-	RiffaResetDevice(devExt, STATUS_DEVICE_DOES_NOT_EXIST, FALSE, NULL, 0);
+	RiffaResetDevice(devExt, STATUS_DEVICE_DOES_NOT_EXIST, FALSE, NULL, 0, FALSE);
 }
 
 /**
@@ -893,7 +905,7 @@ NTSTATUS RiffaEvtDeviceD0Exit(IN WDFDEVICE Device, IN WDF_POWER_DEVICE_STATE Tar
 
 	// Reset to stop any transactions in flight before leaving D0 (interrupts are
 	// already disabled), then mark the hardware absent until D0Entry.
-	RiffaResetDevice(devExt, STATUS_CANCELLED, TRUE, NULL, 0);
+	RiffaResetDevice(devExt, STATUS_CANCELLED, TRUE, NULL, 0, FALSE);
 	return STATUS_SUCCESS;
 }
 
@@ -1127,6 +1139,9 @@ BOOLEAN RiffaProcessInterrupt(IN PDEVICE_EXTENSION DevExt, IN UINT32 Offset,
 			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast = offlast;
 			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].Length = len;
 			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].NewTxn = TRUE;
+			// The read of TX_LEN made this transaction the one a recv cancel ends:
+			// count it, so that RiffaStartCancel never cancels it by mistake
+			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].Seq = ++DevExt->AnnounceSeq[chnl];
 		}
 
 		// TX (PC receive) scatter gather buffer is read.
@@ -1215,7 +1230,12 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 
 			// Finished with upstream transfer.
 			if (intrData[RIFFA_MAX_NUM_CHNLS + chnl].Done == TRUE) {
-				if (InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 1) == 2)
+				if (devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].Cancelling != 0)
+				{
+					// Done of the transaction being cancelled
+					RiffaCancelDone(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
+				}
+				else if (InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 1) == 2)
 				{
 					InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 0);
 					RiffaRecvDone(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
@@ -1242,6 +1262,8 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 					(((UINT64)(intrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast>>1))<<2);
 				devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].Last =
 					(intrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast & 0x1);
+				devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].TxnSeq =
+					intrData[RIFFA_MAX_NUM_CHNLS + chnl].Seq;
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
 					"riffa: fpga:%s chnl:%u, new recv txn (len:%u off:%u last:%u)\n",
 					devExt->Name, chnl, intrData[RIFFA_MAX_NUM_CHNLS + chnl].Length,
@@ -1272,7 +1294,12 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 
 			// Finished with downstream transfer.
 			if (intrData[chnl].Done == TRUE) {
-				if (InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 1) == 2)
+				if (devExt->Chnl[chnl].Cancelling != 0)
+				{
+					// Done of the transaction being cancelled
+					RiffaCancelDone(devExt, chnl);
+				}
+				else if (InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 1) == 2)
 				{
 					InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 0);
 					RiffaSendDone(devExt, chnl);
@@ -1647,7 +1674,7 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	RiffaChnlLock(DevExt, io->Chnl);
 
 	// Check that this isn't an already running transaction
-	if (DevExt->Chnl[io->Chnl].InUse) {
+	if (DevExt->Chnl[io->Chnl].InUse || DevExt->GraceActive != 0) {
 		RiffaChnlUnlock(DevExt, io->Chnl);
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: fpga:%s, ioctl send already in use on channel: %u\n",
@@ -1808,7 +1835,7 @@ VOID RiffaIoctlRecv(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 	RiffaChnlLock(DevExt, RIFFA_MAX_NUM_CHNLS + io->Chnl);
 
 	// Check that this isn't an already running transaction
-	if (DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].InUse) {
+	if (DevExt->Chnl[RIFFA_MAX_NUM_CHNLS + io->Chnl].InUse || DevExt->GraceActive != 0) {
 		RiffaChnlUnlock(DevExt, RIFFA_MAX_NUM_CHNLS + io->Chnl);
 		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
 			"riffa: fpga:%s, ioctl recv already in use on channel: %u\n",
@@ -1980,7 +2007,7 @@ VOID RiffaIoctlReset(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request) {
 
 	// Reset the device and all the channels (completes their pending requests),
 	// with the grace period if DMA was in flight
-	RiffaResetWithGrace(DevExt, STATUS_CANCELLED, NULL, 0);
+	RiffaResetWithGrace(DevExt, STATUS_CANCELLED, NULL, 0, FALSE);
 
 	// Finish this request
 	if (Request != NULL)
@@ -2070,6 +2097,31 @@ VOID RiffaChnlUnlock(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 	DevExt->Chnl[Chnl].CplRequest = NULL;
 	DevExt->Chnl[Chnl].LockOwner = NULL;
 	WdfSpinLockRelease(DevExt->Chnl[Chnl].SpinLock);
+
+	if (request != NULL)
+		WdfRequestCompleteWithInformation(request, status, info);
+}
+
+/**
+ * Same as RiffaChnlUnlock for a caller that took DevLock before the channel
+ * lock: releases both (in reverse order), then completes the recorded request.
+ *
+ * DevExt - Pointer to the Device Extension
+ *
+ * Chnl - Channel number (recv channels offset by RIFFA_MAX_NUM_CHNLS)
+ */
+VOID RiffaChnlUnlockDev(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
+	WDFREQUEST request;
+	NTSTATUS status;
+	ULONG_PTR info;
+
+	request = DevExt->Chnl[Chnl].CplRequest;
+	status = DevExt->Chnl[Chnl].CplStatus;
+	info = DevExt->Chnl[Chnl].CplInfo;
+	DevExt->Chnl[Chnl].CplRequest = NULL;
+	DevExt->Chnl[Chnl].LockOwner = NULL;
+	WdfSpinLockRelease(DevExt->Chnl[Chnl].SpinLock);
+	WdfSpinLockRelease(DevExt->DevLock);
 
 	if (request != NULL)
 		WdfRequestCompleteWithInformation(request, status, info);
@@ -2191,6 +2243,18 @@ VOID RiffaCompleteRequestEx(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl,
 	// Releas the transaction
 	RiffaReleaseDma(DevExt, Chnl);
 
+	// A request being cancelled that a cancellation already took out of the
+	// pending queue
+	if (request == NULL)
+		request = DevExt->Chnl[Chnl].CancelRequest;
+	if (DevExt->Chnl[Chnl].Cancelling != 0 && DevExt->Chnl[Chnl].CancelTimedOut)
+		TimedOut = TRUE;
+	DevExt->Chnl[Chnl].Cancelling = 0;
+	DevExt->Chnl[Chnl].CancelPartial = FALSE;
+	DevExt->Chnl[Chnl].CancelFallback = FALSE;
+	DevExt->Chnl[Chnl].CancelTimedOut = FALSE;
+	DevExt->Chnl[Chnl].CancelRequest = NULL;
+
 	// Get the request (if not already cancelled).
 	if (request == NULL &&
 		!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(DevExt->Chnl[Chnl].PendingQueue, &request)))
@@ -2303,11 +2367,15 @@ VOID RiffaResetHardware(IN PDEVICE_EXTENSION DevExt) {
  * DevExt - Pointer to the Device Extension
  *
  * Status, CanceledRequest, CanceledChnl - As for RiffaResetDevice
+ *
+ * GraceHeld - TRUE if the caller already incremented GraceActive (with the
+ * locks held, see RiffaEvtCancelWorker); it is decremented here in every case
  */
 VOID RiffaResetWithGrace(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status,
-	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl) {
+	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl, IN BOOLEAN GraceHeld) {
 	LARGE_INTEGER grace;
 	BOOLEAN active = FALSE;
+	BOOLEAN held = GraceHeld;
 	UINT32 c;
 
 	// A transfer starting right after this check is aborted by the reset
@@ -2317,11 +2385,18 @@ VOID RiffaResetWithGrace(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status,
 			active = TRUE;
 
 	if (active && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+		// No transfer may start between the two resets (GraceActive): a send
+		// started there could get the data of reads the FPGA issued before the
+		// first reset, and the second reset would release its buffer at once
+		if (!held) {
+			InterlockedIncrement(&DevExt->GraceActive);
+			held = TRUE;
+		}
 		RiffaResetHardware(DevExt);
 		grace.QuadPart = -10000LL * RIFFA_RESET_GRACE_MS;
 		KeDelayExecutionThread(KernelMode, FALSE, &grace);
 	}
-	RiffaResetDevice(DevExt, Status, FALSE, CanceledRequest, CanceledChnl);
+	RiffaResetDevice(DevExt, Status, FALSE, CanceledRequest, CanceledChnl, held);
 }
 
 /**
@@ -2344,9 +2419,12 @@ VOID RiffaResetWithGrace(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status,
  * (completed instead of the queued one of CanceledChnl), or NULL.
  *
  * CanceledChnl - Channel of CanceledRequest
+ *
+ * EndGrace - TRUE from RiffaResetWithGrace: this is the reset that ends a grace
+ * period (GraceActive is decremented with the locks held)
  */
 VOID RiffaResetDevice(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status, IN BOOLEAN PowerDown,
-	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl) {
+	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl, IN BOOLEAN EndGrace) {
 	WDFREQUEST requests[2 * RIFFA_MAX_NUM_CHNLS];
 	NTSTATUS statuses[2 * RIFFA_MAX_NUM_CHNLS];
 	ULONG_PTR infos[2 * RIFFA_MAX_NUM_CHNLS];
@@ -2357,6 +2435,11 @@ VOID RiffaResetDevice(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status, IN BOOLEA
 	RiffaLockAllChnls(DevExt);
 
 	RiffaResetHardwareLocked(DevExt);
+
+	// End of a reset with grace: transfers may start again, before the requests
+	// are completed below (an application can issue the next one at once)
+	if (EndGrace)
+		InterlockedDecrement(&DevExt->GraceActive);
 
 	if (PowerDown) {
 		// The device leaves D0: no register access until D0Entry.
@@ -2414,6 +2497,144 @@ VOID RiffaMarkHardwareAbsent(IN PDEVICE_EXTENSION DevExt) {
 }
 
 /**
+ * Starts the cancel of the transaction of a channel direction (TxnActive) whose
+ * request ends early (timeout, cancellation): the FPGA may still be using the
+ * buffer, so the request stays pending, with the buffer mapped, until the FPGA
+ * signals the done of the cancelled transaction (RiffaCancelDone). No more
+ * scatter gather lists are given meanwhile. If the done does not come within
+ * RIFFA_CANCEL_WAIT_MS (RiffaEvtTimerFunc), or the FPGA has no cancel, the
+ * device is reset instead (RiffaEvtCancelWorker).
+ * Called with DevLock and then the channel lock held (the interrupt lock is
+ * taken, which needs InterruptsEnabled to be stable), at any IRQL up to
+ * DISPATCH_LEVEL. Release them with RiffaChnlUnlockDev.
+ *
+ * DevExt - Pointer to the Device Extension
+ *
+ * Chnl - Channel number (recv channels offset by RIFFA_MAX_NUM_CHNLS)
+ *
+ * Status - Completion status of the request once the cancel is over
+ *
+ * TimedOut - TRUE if the request ends as a timeout
+ *
+ * Request - The request, if a cancellation already removed it from the pending
+ * queue; NULL if it is still there
+ */
+VOID RiffaStartCancel(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl, IN NTSTATUS Status,
+	IN BOOLEAN TimedOut, IN WDFREQUEST Request) {
+	PCHNL_DIR_STATE st = &DevExt->Chnl[Chnl];
+	UINT32 c = (Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS);
+	BOOLEAN written = FALSE;
+
+	if (Request != NULL)
+		st->CancelRequest = Request;
+	if (st->Cancelling != 0)
+		return;		// Already being cancelled (timeout, then the application cancelled it)
+
+	st->CancelStatus = Status;
+	st->CancelTimedOut = TimedOut;
+	st->CancelPartial = (st->ReqdDone != 0);
+	st->CancelFallback = FALSE;
+	st->Cancelling = 1;
+	st->PendingSgList = NULL;	// a deferred scatter gather list is not programmed anymore
+	WdfTimerStop(st->Timer, FALSE);
+
+	// The device left D0 (it was reset on the way) or is gone: nothing uses the
+	// buffer and nothing can be done. Only this request ends, as before.
+	if (!DevExt->HardwarePresent) {
+		RiffaCompleteRequestEx(DevExt, Chnl, st->CancelStatus, st->CancelTimedOut, TRUE, NULL);
+		return;
+	}
+
+	// A done already seen and kept for later (ExpectDone 1): the transaction is
+	// over in the FPGA, there is nothing to cancel
+	if (st->ExpectDone == 1) {
+		st->CancelPartial = FALSE;
+		RiffaCancelDone(DevExt, Chnl);
+		return;
+	}
+
+	// A send whose first scatter gather list was not programmed yet (deferred
+	// RiffaEvtProgramDma) was never announced to the FPGA
+	if (Chnl < RIFFA_MAX_NUM_CHNLS && st->Provided == 0) {
+		RiffaCompleteRequestEx(DevExt, Chnl, st->CancelStatus, st->CancelTimedOut, TRUE, NULL);
+		return;
+	}
+
+	if ((DevExt->Capabilities & RIFFA_CAP_CANCEL) && DevExt->InterruptsEnabled) {
+		if (Chnl < RIFFA_MAX_NUM_CHNLS) {
+			WRITE_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(c, RIFFA_CANCEL_REG), 1);
+		}
+		else {
+			// The ISR reads TX_LEN of the next transaction as soon as the FPGA
+			// announces it, and a cancel written after that read would end that
+			// transaction. Write it only if none was acknowledged since the
+			// transaction of this request: otherwise this one is already over
+			// and its done is on its way.
+			WdfInterruptAcquireLock(DevExt->Interrupt);
+			if (DevExt->AnnounceSeq[c] == st->ActiveSeq)
+				WRITE_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(c, RIFFA_CANCEL_REG), 2);
+			WdfInterruptReleaseLock(DevExt->Interrupt);
+		}
+		written = TRUE;
+	}
+
+	if (written) {
+		// Wait for the done (bounded)
+		st->TimerDeadline = KeQueryInterruptTime() + (ULONGLONG)RIFFA_CANCEL_WAIT_MS * 10000;
+		WdfTimerStart(st->Timer, WDF_REL_TIMEOUT_IN_MS(RIFFA_CANCEL_WAIT_MS));
+	}
+	else {
+		// The FPGA has no cancel, or its interrupt is not connected (the device is
+		// entering or leaving D0): reset it
+		st->CancelFallback = TRUE;
+		WdfWorkItemEnqueue(st->CancelWorkItem);
+	}
+}
+
+/**
+ * Done of a channel direction whose transaction is being cancelled: after it
+ * the FPGA does not use the buffer anymore, and the request is completed with
+ * the status given to RiffaStartCancel and the words the FPGA transferred.
+ * Called with the channel lock held.
+ *
+ * DevExt - Pointer to the Device Extension
+ *
+ * Chnl - Channel number (recv channels offset by RIFFA_MAX_NUM_CHNLS)
+ */
+VOID RiffaCancelDone(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
+	PCHNL_DIR_STATE st = &DevExt->Chnl[Chnl];
+	UINT32 tnfr;
+
+	// Always acknowledge the done: the next one of this direction waits for it
+	tnfr = RiffaReadTnfrLen(DevExt, Chnl, NULL);
+
+	if (st->CancelPartial && st->Cancelling == 1) {
+		// A partial done was requested (split transfer) when the cancel was
+		// written: this can be that one, with the final done still to come, and
+		// they cannot be told apart. The FPGA is not using the buffer anymore,
+		// but the request (and so the channel) is kept until a second done or
+		// the end of the wait (RiffaEvtTimerFunc): a late final done must not be
+		// taken for the done of the next request.
+		st->Cancelling = 2;
+		return;
+	}
+
+	// Words transferred before the FPGA stopped. After a partial done the
+	// length register is not reliable: keep the words confirmed so far.
+	if (!st->CancelPartial)
+		st->Confirmed = (((UINT64)tnfr)<<2);
+
+	DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+		"riffa: fpga:%s chnl:%u, %s txn cancelled, words transferred: %lu\n", DevExt->Name,
+		(Chnl < RIFFA_MAX_NUM_CHNLS ? Chnl : Chnl - RIFFA_MAX_NUM_CHNLS),
+		(Chnl < RIFFA_MAX_NUM_CHNLS ? "send" : "recv"), tnfr);
+
+	// A recv transaction announced meanwhile stays for the next request
+	RiffaCompleteRequestEx(DevExt, Chnl, st->CancelStatus, st->CancelTimedOut,
+		(BOOLEAN)(Chnl < RIFFA_MAX_NUM_CHNLS), NULL);
+}
+
+/**
  * Called when a request in a pending queue is cancelled: by the application
  * (CancelIo, thread or process exit) or by the framework (queue purged on
  * device stop or removal). The driver owns the request and must complete it.
@@ -2452,11 +2673,35 @@ VOID RiffaEvtCancelWorker(IN WDFWORKITEM WorkItem) {
 	WDFREQUEST request;
 	PLIST_ENTRY entry;
 	UINT32 chnl;
+	BOOLEAN fallback;
 
 	devExt = RiffaGetDeviceContext(WdfIoQueueGetDevice(WdfWorkItemGetParentObject(WorkItem)));
 	chnl = RiffaGetTimerContext(WorkItem)->Chnl;
 
 	for (;;) {
+		// First, a cancel that was not possible (no cancel in the FPGA, device not
+		// accessible) or not answered in time: the only way left to stop the FPGA
+		// before the buffer is released is the reset, which aborts the transfers of
+		// all the channels. Host reads the FPGA issued before it can still be served
+		// afterwards (send buffers): every buffer stays mapped for a grace period,
+		// then the device is reset again and the requests are completed.
+		WdfSpinLockAcquire(devExt->DevLock);
+		RiffaChnlLock(devExt, chnl);
+		fallback = (devExt->Chnl[chnl].Cancelling != 0 && devExt->Chnl[chnl].CancelFallback);
+		devExt->Chnl[chnl].CancelFallback = FALSE;
+		// Decided with the locks held: from here no new transfer starts until
+		// the reset is over (a done arriving meanwhile only completes this one)
+		if (fallback)
+			InterlockedIncrement(&devExt->GraceActive);
+		RiffaChnlUnlockDev(devExt, chnl);
+		if (fallback) {
+			DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+				"riffa: fpga:%s chnl:%u, %s not cancelled, resetting\n", devExt->Name,
+				(chnl < RIFFA_MAX_NUM_CHNLS ? chnl : chnl - RIFFA_MAX_NUM_CHNLS),
+				(chnl < RIFFA_MAX_NUM_CHNLS ? "send" : "recv"));
+			RiffaResetWithGrace(devExt, STATUS_CANCELLED, NULL, 0, TRUE);
+		}
+
 		WdfSpinLockAcquire(devExt->CancelLock);
 		if (IsListEmpty(&devExt->Chnl[chnl].CanceledList)) {
 			WdfSpinLockRelease(devExt->CancelLock);
@@ -2467,11 +2712,12 @@ VOID RiffaEvtCancelWorker(IN WDFWORKITEM WorkItem) {
 		request = (WDFREQUEST)WdfObjectContextGetObject(
 			CONTAINING_RECORD(entry, REQUEST_EXTENSION, CancelEntry));
 
+		WdfSpinLockAcquire(devExt->DevLock);
 		RiffaChnlLock(devExt, chnl);
 		if (devExt->Chnl[chnl].ActiveRequest != request) {
 			// The channel was already finished by another path (done, timeout or
 			// reset) while the cancellation was pending: only complete the request.
-			RiffaChnlUnlock(devExt, chnl);
+			RiffaChnlUnlockDev(devExt, chnl);
 			WdfRequestCompleteWithInformation(request, STATUS_CANCELLED, 0);
 			continue;
 		}
@@ -2479,20 +2725,15 @@ VOID RiffaEvtCancelWorker(IN WDFWORKITEM WorkItem) {
 			// Nothing was programmed in the FPGA for this request (e.g. a receive
 			// still waiting for the FPGA to announce data): clear this channel only.
 			RiffaCompleteRequestEx(devExt, chnl, STATUS_CANCELLED, FALSE, TRUE, request);
-			RiffaChnlUnlock(devExt, chnl);
+			RiffaChnlUnlockDev(devExt, chnl);
 			continue;
 		}
-		RiffaChnlUnlock(devExt, chnl);
 
-		// A transaction is active: the FPGA may still access the buffer. Without a
-		// per-channel cancel, the only safe way to stop it before the buffer is
-		// released is a global reset, which aborts the transfers of all the channels.
-		// Host reads the FPGA issued before the reset can still be served afterwards
-		// (send buffers): keep every buffer mapped for a grace period, then reset
-		// again (drops completions that arrived meanwhile) and release.
-		// TODO: replace by the per-channel cancel (cancel bit, bounded wait for the
-		// done, reset only as fallback). See docs/driver-notes.md, "Decided policy".
-		RiffaResetWithGrace(devExt, STATUS_CANCELLED, request, chnl);
+		// A transaction is active: the FPGA may still access the buffer. Cancel
+		// that transaction; the request is completed when the FPGA signals its
+		// done (or after the reset, if the cancel is not possible or not answered).
+		RiffaStartCancel(devExt, chnl, STATUS_CANCELLED, FALSE, request);
+		RiffaChnlUnlockDev(devExt, chnl);
 	}
 }
 
@@ -2514,19 +2755,48 @@ VOID RiffaEvtTimerFunc(IN WDFTIMER Timer) {
 	// Cancel the request, unless this callback belongs to an earlier arming of
 	// the timer: the request already completed (a new one may be running) or the
 	// timer was re-armed with a later deadline.
+	// DevLock first (lock order): RiffaStartCancel needs it.
+	WdfSpinLockAcquire(devExt->DevLock);
 	RiffaChnlLock(devExt, chnl);
-	if (devExt->Chnl[chnl].InUse && devExt->Chnl[chnl].Timeout > 0) {
+	if (devExt->Chnl[chnl].InUse &&
+		(devExt->Chnl[chnl].Timeout > 0 || devExt->Chnl[chnl].Cancelling != 0)) {
 		now = KeQueryInterruptTime();
-		if (now + RIFFA_TIMER_SLACK >= devExt->Chnl[chnl].TimerDeadline) {
-			RiffaCompleteRequest(devExt, chnl, STATUS_CANCELLED, TRUE, TRUE);
-		}
-		else {
+		if (now + RIFFA_TIMER_SLACK < devExt->Chnl[chnl].TimerDeadline) {
 			// Early or stale callback: wait for the rest of the current deadline
 			// (a negative due time is relative, in 100 ns units)
 			WdfTimerStart(Timer, -((LONGLONG)(devExt->Chnl[chnl].TimerDeadline - now)));
 		}
+		else if (devExt->Chnl[chnl].Cancelling == 2) {
+			// Cancel of a split transfer: one done came and no second one within
+			// the wait, so it was the final one (see RiffaCancelDone)
+			RiffaCompleteRequestEx(devExt, chnl, devExt->Chnl[chnl].CancelStatus,
+				devExt->Chnl[chnl].CancelTimedOut, (BOOLEAN)(chnl < RIFFA_MAX_NUM_CHNLS), NULL);
+		}
+		else if (devExt->Chnl[chnl].Cancelling == 1) {
+			// The cancel was not answered: reset the device. The reset waits,
+			// which needs PASSIVE_LEVEL: the cancel work item does it. If the
+			// device left D0 meanwhile (reset on the way) or is gone, only this
+			// request ends.
+			if (!devExt->HardwarePresent) {
+				RiffaCompleteRequestEx(devExt, chnl, devExt->Chnl[chnl].CancelStatus,
+					devExt->Chnl[chnl].CancelTimedOut, TRUE, NULL);
+			}
+			else if (!devExt->Chnl[chnl].CancelFallback) {
+				devExt->Chnl[chnl].CancelFallback = TRUE;
+				WdfWorkItemEnqueue(devExt->Chnl[chnl].CancelWorkItem);
+			}
+		}
+		else if (devExt->Chnl[chnl].TxnActive) {
+			// Timeout with a transaction programmed: the FPGA may still be using
+			// the buffer. Cancel the transaction; the request is completed (as
+			// timed out) at its done.
+			RiffaStartCancel(devExt, chnl, STATUS_CANCELLED, TRUE, NULL);
+		}
+		else {
+			RiffaCompleteRequest(devExt, chnl, STATUS_CANCELLED, TRUE, TRUE);
+		}
 	}
-	RiffaChnlUnlock(devExt, chnl);
+	RiffaChnlUnlockDev(devExt, chnl);
 }
 
 
@@ -2550,6 +2820,9 @@ VOID RiffaStartRecvTransaction(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 
 	// Stop the timer (if set)
 	WdfTimerStop(DevExt->Chnl[Chnl].Timer, FALSE);
+
+	// The transaction announced last is now the one of this request
+	DevExt->Chnl[Chnl].ActiveSeq = DevExt->Chnl[Chnl].TxnSeq;
 
 	// Start a recv transaction.
 	if (DevExt->Chnl[Chnl].Length) {
@@ -2700,6 +2973,11 @@ VOID RiffaProgramScatterGather(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl) {
 		return;
 
 	// Stop the timer (if set)
+	// A transaction being cancelled gets no more scatter gather lists, nor a
+	// split request (no register of it may be written until its done)
+	if (DevExt->Chnl[Chnl].Cancelling != 0)
+		return;
+
 	WdfTimerStop(DevExt->Chnl[Chnl].Timer, FALSE);
 
 	// OK, then get the variables.
@@ -2966,6 +3244,11 @@ BOOLEAN RiffaEvtProgramDma(IN WDFDMATRANSACTION Transaction, IN WDFDEVICE Device
 		return TRUE;
 	}
 
+	// Nothing is programmed for a transaction being cancelled, nor between the
+	// two resets of a reset with grace (the second one ends this transaction)
+	if (devExt->Chnl[chnl].Cancelling != 0 || devExt->GraceActive != 0)
+		return TRUE;
+
 	// Save the scatter gather list
 	devExt->Chnl[chnl].SgList = SgList;
 	devExt->Chnl[chnl].SgPos = 0;
@@ -3001,7 +3284,8 @@ VOID RiffaEvtProgramDmaDpc(IN WDFDPC Dpc) {
 	sgList = (PSCATTER_GATHER_LIST)InterlockedExchangePointer(
 		(PVOID volatile *)&devExt->Chnl[chnl].PendingSgList, NULL);
 	// Ignore it if the transaction was released meanwhile (reset, timeout)
-	if (sgList != NULL && devExt->Chnl[chnl].DmaActive) {
+	if (sgList != NULL && devExt->Chnl[chnl].DmaActive && devExt->Chnl[chnl].Cancelling == 0 &&
+		devExt->GraceActive == 0) {
 		devExt->Chnl[chnl].SgList = sgList;
 		devExt->Chnl[chnl].SgPos = 0;
 		if (chnl < RIFFA_MAX_NUM_CHNLS &&

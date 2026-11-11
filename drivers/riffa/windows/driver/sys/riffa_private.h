@@ -21,6 +21,15 @@
 #define RIFFA_RX_TNFR_LEN_REG		0xD
 #define RIFFA_TX_TNFR_LEN_REG		0xE
 #define RIFFA_NAME_REG				0xF
+#define RIFFA_CAPS_REG				0x0		// Read, channel 0, only if RIFFA_INFO_HAS_CAPS
+#define RIFFA_CANCEL_REG			0xF		// Write: bit 0 cancels the channel's send, bit 1 its recv
+
+// Info register bit: the FPGA has a capability register (RIFFA_CAPS_REG)
+#define RIFFA_INFO_HAS_CAPS			0x80000000
+
+// Capability register bit: the FPGA can cancel the transaction of one channel
+// direction (RIFFA_CANCEL_REG)
+#define RIFFA_CAP_CANCEL			0x1
 
 // Size of common buffer for scatter gather elements
 #define RIFFA_MIN_SG_BUF_SIZE (4*1024)
@@ -54,6 +63,11 @@
 // completion timeout (default range 50 us - 50 ms): reads the FPGA issued before
 // the reset can still be served by the host until then.
 #define RIFFA_RESET_GRACE_MS (100)
+
+// Time to wait for the done of a cancelled transaction before the device is
+// reset instead (in milliseconds). The FPGA answers once the DMA in flight has
+// ended: normally microseconds.
+#define RIFFA_CANCEL_WAIT_MS (100)
 
 // The structure used to hold data transfer information
 typedef struct RIFFA_FPGA_CHNL_IO {
@@ -93,6 +107,14 @@ typedef struct CHNL_DIR_STATE {
 	WDFREQUEST				ActiveRequest;	// Request currently owning the channel direction
 	LIST_ENTRY				CanceledList;	// Cancelled requests waiting for CancelWorkItem (CancelLock)
 	WDFWORKITEM				CancelWorkItem;
+	LONG					Cancelling;	// Transaction being cancelled: 1 waiting for its done, 2 one done seen (a second may follow)
+	BOOLEAN					CancelPartial;	// A partial done was requested when the cancel was written
+	BOOLEAN					CancelFallback;	// The cancel is not possible or was not answered: reset (CancelWorkItem)
+	BOOLEAN					CancelTimedOut;	// The cancelled request ends as a timeout
+	NTSTATUS				CancelStatus;	// Completion status of the cancelled request
+	WDFREQUEST				CancelRequest;	// Cancelled request already out of the pending queue, or NULL
+	ULONG					TxnSeq;		// recv: AnnounceSeq of the transaction announced last
+	ULONG					ActiveSeq;	// recv: AnnounceSeq of the transaction of the current request
 	UINT64					Length;
 	UINT64					Offset;
 	UINT32					Last;
@@ -118,6 +140,7 @@ typedef struct CHNL_DIR_STATE {
 // Struct for holding interrupt signals and data
 typedef struct INTR_CHNL_DIR_DATA {
 	BOOLEAN 				NewTxn;
+	ULONG					Seq;		// AnnounceSeq of NewTxn
 	UINT32 					OffLast;
 	UINT32 					Length;
 	BOOLEAN 				SgRead;
@@ -153,6 +176,9 @@ typedef struct _DEVICE_EXTENSION {
 	WDFTIMER				WatchdogTimer;
 	WDFWORKITEM				WatchdogWorkItem;
 	LONG					ReloadRequested; // reload driver request after reconfiguration
+	UINT32					Capabilities;	// Capability register of the FPGA (0 if it has none)
+	ULONG					AnnounceSeq[RIFFA_MAX_NUM_CHNLS];	// recv: transactions acknowledged by the ISR (TX_LEN reads)
+	LONG					GraceActive;	// Resets with a grace period running: no new transfers
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
 // The request extension for the request object
@@ -228,13 +254,17 @@ VOID RiffaChnlUnlock(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 BOOLEAN RiffaChnlValid(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 VOID RiffaStartTimer(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 VOID RiffaResetDevice(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status, IN BOOLEAN PowerDown,
-	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl);
+	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl, IN BOOLEAN EndGrace);
 VOID RiffaMarkHardwareAbsent(IN PDEVICE_EXTENSION DevExt);
 VOID RiffaResetHardware(IN PDEVICE_EXTENSION DevExt);
 VOID RiffaResetWithGrace(IN PDEVICE_EXTENSION DevExt, IN NTSTATUS Status,
-	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl);
+	IN WDFREQUEST CanceledRequest, IN UINT32 CanceledChnl, IN BOOLEAN GraceHeld);
 VOID RiffaReleaseDma(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 EVT_WDF_TIMER RiffaEvtTimerFunc;
+VOID RiffaStartCancel(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl, IN NTSTATUS Status,
+	IN BOOLEAN TimedOut, IN WDFREQUEST Request);
+VOID RiffaCancelDone(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
+VOID RiffaChnlUnlockDev(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl);
 EVT_WDF_WORKITEM RiffaEvtCancelWorker;
 EVT_WDF_DPC RiffaEvtProgramDmaDpc;
 
