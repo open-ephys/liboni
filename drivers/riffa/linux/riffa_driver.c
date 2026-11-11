@@ -825,11 +825,13 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 	unsigned long long length = 0;
 	unsigned long long overflow = 0;
 	unsigned long long capacity = (((unsigned long long)len)<<2);
-	unsigned long long recvd = 0;
+	unsigned long long recvd = 0;		// words of the current transaction (bytes)
+	unsigned long long total = 0;		// bytes of the completed transactions of this call
 	unsigned long long bytes;
 	unsigned long long prev_bytes = 0;	// user bytes of the list before the current one
 	unsigned long long cur_bytes = 0;	// user bytes of the current list
-	unsigned long udata = (unsigned long)bufp;
+	const unsigned long ubase = (unsigned long)bufp;	// every transaction's offset is from here
+	unsigned long udata = ubase;
 	unsigned long max_ptr;
 
 	int gen = atomic_read(&sc->reset_gen);	// a reset ends this transfer
@@ -857,7 +859,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv aborted by a reset or device removal\n", sc->id, chnl);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
-				return -100 - (long)(recvd>>2);
+				return -100 - (long)((total + recvd)>>2);
 			}
 			if (fatal_signal_pending(current)) {
 				// Killed (only fatal signals end a transfer): as Windows, a
@@ -878,7 +880,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				schedule_work(&sc->gone_work);	// a vanished device also looks like this
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
-				return -100 - (long)(recvd>>2);
+				return -100 - (long)((total + recvd)>>2);
 			}
 		}
 		tymeout = tymeouto;
@@ -899,8 +901,8 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			prev_bytes = 0;
 			cur_bytes = 0;
 			// Check for address overflow
-			max_ptr = (unsigned long)(udata + offset + length - 1);
-			if (max_ptr < udata) {
+			max_ptr = (unsigned long)(ubase + offset + length - 1);
+			if (max_ptr < ubase) {
 				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv pointer address overflow\n", sc->id, chnl);
 				overflow = length;
 				length = 0;
@@ -918,7 +920,9 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			}
 			// Use the recv common buffer to share the scatter gather elements.
 			if (length > 0 || overflow > 0) {
-				udata = udata + offset;
+				// Offsets are from the start of the buffer for every
+				// transaction of the call (as Windows)
+				udata = ubase + offset;
 				// Pin and map the whole region of this transaction before
 				// telling the FPGA anything; kept until the done
 				if (length > 0) {
@@ -942,7 +946,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				if (write_sg_regs(sc, chnl, 1, gen, num_sg)) {
 					unmap_user_region(sc, d->map);
 					d->map = NULL;
-					return -100 - (long)(recvd>>2);
+					return -100 - (long)((total + recvd)>>2);
 				}
 				dma_active = 1;
 				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, num_sg);
@@ -968,7 +972,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				if (write_sg_regs(sc, chnl, 1, gen, num_sg)) {
 					unmap_user_region(sc, d->map);
 					d->map = NULL;
-					return -100 - (long)(recvd>>2);
+					return -100 - (long)((total + recvd)>>2);
 				}
 				DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, recv sg buf populated, %d sent\n", sc->id, chnl, num_sg);
 			}
@@ -978,16 +982,20 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			// Ignore if we haven't received offlast/len.
 			if (last == -1)
 				break;
-			// Update with the true value of words transferred.
+			// Update with the true value of words transferred (data spilled
+			// beyond the buffer included, as Windows); the call returns the
+			// sum over its transactions
 			recvd = (((unsigned long long)msg)<<2);
+			total += recvd;
+			recvd = 0;
 			// The transaction is over: release its memory
 			unmap_user_region(sc, d->map);
 			d->map = NULL;
 			dma_active = 0;
-			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, received %d words\n", sc->id, chnl, (unsigned int)(recvd>>2));
+			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, received %d words\n", sc->id, chnl, (unsigned int)(total>>2));
 			// Return if this was the last transaction.
 			if (last)
-				return err ? err : (long)(recvd>>2);
+				return err ? err : (long)(total>>2);
 			break;
 
 		default: 
@@ -1008,6 +1016,11 @@ static inline long chnl_recv_wrapcheck(struct fpga_state * sc, int chnl,
 	// Validate the parameters.
 	if (chnl >= sc->num_chnls || chnl < 0) {
 		printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv channel invalid!\n", sc->id, chnl);
+		return -EINVAL;
+	}
+	if (len == 0) {
+		// Nowhere to receive: rejected without touching the channel (as Windows)
+		printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv with zero capacity\n", sc->id, chnl);
 		return -EINVAL;
 	}
 	if (udata & 0x3) {
@@ -1204,6 +1217,14 @@ static inline long chnl_send_wrapcheck(struct fpga_state * sc, int chnl,
 		printk(KERN_INFO "riffa: fpga:%d chnl:%d, send channel invalid!\n", sc->id, chnl);
 		return -EINVAL;
 	}
+	if (last > 1) {
+		printk(KERN_INFO "riffa: fpga:%d chnl:%d, send last must be 0 or 1\n", sc->id, chnl);
+		return -EINVAL;
+	}
+	// Nothing to send: done without touching the FPGA (as Windows; before the
+	// pointer checks, which assume at least one word)
+	if (len == 0)
+		return 0;
 	max_ptr = (unsigned long)(udata + length - 1);
 	if (max_ptr < udata) {
 		printk(KERN_ERR "riffa: fpga:%d chnl:%d, send pointer address overflow\n", sc->id, chnl);
@@ -1431,13 +1452,31 @@ static void reset_fpga(struct fpga_state * sc)
 	mutex_unlock(&sc->reset_mutex);
 }
 
-static inline int reset(long id)
+/*
+ * True if another open file holds the lock of the device: its sends, receives
+ * and resets are refused (as Windows: access denied).
+ */
+static inline int locked_by_other(struct fpga_state * sc, struct file * filp)
+{
+	int other;
+
+	mutex_lock(&sc->lock);
+	other = (sc->lockedFile != NULL && sc->lockedFile != filp);
+	mutex_unlock(&sc->lock);
+	return other;
+}
+
+static inline int reset(long id, struct file * filp)
 {
 	struct fpga_state * sc;
 	int err;
 
 	if ((sc = fpga_get(id, &err)) == NULL)
 		return err;
+	if (locked_by_other(sc, filp)) {
+		fpga_put(sc);
+		return -EACCES;
+	}
 	reset_fpga(sc);
 	fpga_put(sc);
 	return 0;
@@ -1524,8 +1563,11 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 		}
 		if ((sc = fpga_get(io.id, &err)) == NULL)
 			return err;
-		ret = chnl_send_wrapcheck(sc, io.chnl, io.data, io.len, io.offset,
-				io.last, io.timeout);
+		if (locked_by_other(sc, filp))
+			ret = -EACCES;
+		else
+			ret = chnl_send_wrapcheck(sc, io.chnl, io.data, io.len, io.offset,
+					io.last, io.timeout);
 		fpga_put(sc);
 		return ret;
 	case IOCTL_RECV:
@@ -1535,7 +1577,10 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 		}
 		if ((sc = fpga_get(io.id, &err)) == NULL)
 			return err;
-		ret = chnl_recv_wrapcheck(sc, io.chnl, io.data, io.len, io.timeout);
+		if (locked_by_other(sc, filp))
+			ret = -EACCES;
+		else
+			ret = chnl_recv_wrapcheck(sc, io.chnl, io.data, io.len, io.timeout);
 		fpga_put(sc);
 		return ret;
 	case IOCTL_LIST:
@@ -1548,7 +1593,7 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 	// The id comes from user space; fpga_get checks it (as a long, so values
 	// that do not fit in an int are rejected too).
 	case IOCTL_RESET:
-		return reset((long)ioctlparam);
+		return reset((long)ioctlparam, filp);
 	case IOCTL_LOCK:
 		return fpga_lock((long)ioctlparam, filp);
 	case IOCTL_UNLOCK:
