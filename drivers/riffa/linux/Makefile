@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 # ----------------------------------------------------------------------
 # Copyright (c) 2016, The Regents of the University of California All
 # rights reserved.
@@ -63,6 +64,10 @@ DBUGVAL := DBUG
 
 obj-m += $(NAME).o
 $(NAME)-y := riffa_driver.o
+
+# The rules below are for the userspace build; Kbuild (KERNELRELEASE set) only needs
+# obj-m above, and would otherwise see two recipes for $(NAME).o (module and library)
+ifeq ($(KERNELRELEASE),)
 
 # Helper functions
 define assert
@@ -152,4 +157,4 @@ uninstall:
 	ldconfig
 	depmod
 
-
+endif

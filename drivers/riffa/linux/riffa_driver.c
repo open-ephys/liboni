@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-3-Clause
 // ----------------------------------------------------------------------
 // Copyright (c) 2016, The Regents of the University of California All
 // rights reserved.
@@ -42,6 +43,8 @@
  * History: @mattj: Initial release. Version 2.0.
  */
 
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -74,12 +77,6 @@ MODULE_LICENSE("Dual BSD/GPL");
 MODULE_DESCRIPTION("PCIe driver for RIFFA, Linux (2.6.27+)");
 MODULE_AUTHOR("Matt Jacobsen, Patrick Lai");
 
-#ifndef __devinit
-#define __devinit
-#define __devexit
-#define __devexit_p
-#endif
-
 #define CHNL_REG(c, o) ((c<<4) + o)
 #if !defined(__LP64__) && !defined(_LP64)
 #define BUILD_32 1
@@ -111,7 +108,7 @@ struct sg_mapping {
 #define EV_TXN_DONE_LATER 0x10	// recv only: done of the announced transaction (after EV_TXN)
 
 struct chnl_dir {
-	volatile unsigned long flags;
+	unsigned long flags;		// CHNL_FLAG_BUSY, atomic bit operations only
 	wait_queue_head_t waitq;
 	spinlock_t lock;		// protects the fields below (taken in the interrupt handler)
 	int active;			// a send/recv owns this direction
@@ -175,7 +172,7 @@ static struct workqueue_struct * riffa_wq;	// device reloads (drained before the
 // MEMORY ALLOCATION & HELPER FUNCTIONS
 ///////////////////////////////////////////////////////
 
-/** 
+/*
  * Returns the value at the specified address.
  */
 static inline unsigned int read_reg(struct fpga_state * sc, int offset)
@@ -183,7 +180,7 @@ static inline unsigned int read_reg(struct fpga_state * sc, int offset)
 	return readl(sc->bar0 + (offset<<2));
 }
 
-/** 
+/*
  * Writes the value to the specified address.
  */
 static inline void write_reg(struct fpga_state * sc, int offset, unsigned int val)
@@ -192,7 +189,7 @@ static inline void write_reg(struct fpga_state * sc, int offset, unsigned int va
 }
 
 #ifdef BUILD_32
-/**
+/*
  * Needed for 32 bit OS because dma_map_sg macro eventually does some 64 bit
  * division.
  */
@@ -209,7 +206,7 @@ unsigned long long __udivdi3(unsigned long long num, unsigned long long den)
 #define PCI_EXP_DEVCTL2_IDO_REQ_EN 0x100
 #define PCI_EXP_DEVCTL2_IDO_CMP_EN 0x200
 #else
-/** 
+/*
  * These are badly named in pre-3.6.11 kernel versions.  We COULD do the same
  * check as above, however (annoyingly) linux for tegra (based on post-3.6.11)
  * picked up the header file from some pre-3.6.11 version, so we'll just make
@@ -224,7 +221,7 @@ unsigned long long __udivdi3(unsigned long long num, unsigned long long den)
 #endif
 
 #if LINUX_VERSION_CODE <= KERNEL_VERSION(3,6,11)
-/**
+/*
  * Code used to set ETB and RCB, but not available before 3.0, or incorrectly
  * defined before 3.7. As it is peppered throughout the clean up code, it's just
  * easier to copy the declarations (not verbatim) here than a bunch of conditionals
@@ -287,7 +284,7 @@ int pcie_capability_write_dword(struct pci_dev *dev, int pos, u32 val)
 }
 #endif
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,18,0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 18, 0)
 	#define pci_alloc_consistent(d, s, a)     dma_alloc_coherent(&(d)->dev, s, a, GFP_ATOMIC)
 	#define pci_free_consistent(d, s, a, b)   dma_free_coherent(&(d)->dev, s, a, b)
 	#define pci_set_dma_mask(d, m)            dma_set_mask(&(d)->dev, m)
@@ -316,7 +313,7 @@ static inline void record_event(struct fpga_state * sc, int chnl, int is_recv,
 		return;
 	}
 	if (ev == EV_TXN && (d->ev & (EV_TXN | EV_TXN_LEN)))
-		printk_ratelimited(KERN_ERR "riffa: fpga:%d chnl:%d, recv txn announced before the previous one was read, previous dropped\n",
+		pr_err_ratelimited("fpga:%d chnl:%d, recv txn announced before the previous one was read, previous dropped\n",
 			sc->id, chnl);
 	d->ev |= ev;
 }
@@ -406,7 +403,7 @@ static inline void clear_events(struct chnl_dir * d)
 	spin_unlock_irqrestore(&d->lock, flags);
 }
 
-/**
+/*
  * Reads the interrupt vector and processes it. If processing VECT0, off will
  * be 0. If processing VECT1, off will be 6.
  */
@@ -434,9 +431,9 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 	int chnl;
 	int i;
 
-//printk(KERN_INFO "riffa: intrpt_handler received:%08x\n", vect);
+//pr_info("intrpt_handler received:%08x\n", vect);
 	if (vect & 0xC0000000) {
-		printk(KERN_ERR "riffa: fpga:%d, received bad interrupt vector:%08x\n", sc->id, vect);
+		pr_err("fpga:%d, received bad interrupt vector:%08x\n", sc->id, vect);
 		return;
 	}
 
@@ -512,7 +509,7 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 	}
 }
 
-/**
+/*
  * Interrupt handler for all interrupts on all files. Reads data/values
  * from FPGA and wakes up waiting threads to process the data. Always returns
  * IRQ_HANDLED.
@@ -528,7 +525,7 @@ static irqreturn_t intrpt_handler(int irq, void *dev_id)
 	vect1 = 0;
 
 	if (sc == NULL) {
-		printk(KERN_ERR "riffa: invalid fpga_state pointer\n");
+		pr_err("invalid fpga_state pointer\n");
 		return IRQ_HANDLED;
 	}
 
@@ -559,7 +556,7 @@ static irqreturn_t intrpt_handler(int irq, void *dev_id)
 // FILE OPERATION HANDLERS
 ///////////////////////////////////////////////////////
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
 #define kvmalloc_array(n, size, flags) kcalloc(n, size, flags)
 #endif
 
@@ -580,7 +577,7 @@ static void unmap_user_region(struct fpga_state * sc, struct sg_mapping * map)
 	if (map->nents > 0)
 		dma_unmap_sg(&sc->dev->dev, map->sgt.sgl, map->sgt.orig_nents, map->direction);
 	sg_free_table(&map->sgt);
-	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
 	unpin_user_pages_dirty_lock(map->pages, map->num_pages, dirty);
 	#else
 	for (i = 0; i < map->num_pages; ++i) {
@@ -630,13 +627,13 @@ static struct sg_mapping * map_user_region(struct fpga_state * sc, int chnl,
 	}
 
 	// Pin the user pages
-	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
 	pinned = pin_user_pages_fast(udata & PAGE_MASK, (int)num_pages, gup, map->pages);
 	#else
 	pinned = get_user_pages_fast(udata & PAGE_MASK, (int)num_pages, gup, map->pages);
 	#endif
 	if (pinned < 0 || (unsigned long)pinned < num_pages) {
-		printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s unable to pin the user buffer (%ld of %lu pages)\n",
+		pr_err("fpga:%d chnl:%d, %s unable to pin the user buffer (%ld of %lu pages)\n",
 			sc->id, chnl, dir, pinned, num_pages);
 		map->num_pages = (pinned > 0 ? pinned : 0);
 		err = -EFAULT;
@@ -659,7 +656,7 @@ static struct sg_mapping * map_user_region(struct fpga_state * sc, int chnl,
 
 	map->nents = dma_map_sg(&sc->dev->dev, map->sgt.sgl, map->sgt.orig_nents, direction);
 	if (map->nents <= 0) {
-		printk(KERN_ERR "riffa: fpga:%d chnl:%d, %s unable to map the user buffer\n", sc->id, chnl, dir);
+		pr_err("fpga:%d chnl:%d, %s unable to map the user buffer\n", sc->id, chnl, dir);
 		map->nents = 0;
 		sg_free_table(&map->sgt);
 		err = -ENOMEM;
@@ -670,7 +667,7 @@ static struct sg_mapping * map_user_region(struct fpga_state * sc, int chnl,
 	return map;
 
 err_unpin:
-	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5,6,0)
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
 	unpin_user_pages(map->pages, map->num_pages);
 	#else
 	for (i = 0; i < map->num_pages; ++i)
@@ -801,7 +798,7 @@ static inline int write_send_start(struct fpga_state * sc, int chnl, int gen,
 	return 0;
 }
 
-/**
+/*
  * Reads data from the FPGA. Will block until all the data is received from the
  * FPGA unless timeout is non-zero. If timeout is non-zero, the function will 
  * block until all the data is received or until the timeout expires. Received 
@@ -859,7 +856,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			if (transfer_ended(sc, gen)) {
 				// The reset stopped the FPGA (after the grace period), or the
 				// device is gone: safe to release
-				printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv aborted by a reset or device removal\n", sc->id, chnl);
+				pr_info("fpga:%d chnl:%d, recv aborted by a reset or device removal\n", sc->id, chnl);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)((total + recvd)>>2);
@@ -879,7 +876,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			if (tymeout == 0) {
 				// As Windows until the per-stream cancel: the buffer is released
 				// even if the FPGA is still writing it
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv timed out\n", sc->id, chnl);
+				pr_err("fpga:%d chnl:%d, recv timed out\n", sc->id, chnl);
 				schedule_work(&sc->gone_work);	// a vanished device also looks like this
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
@@ -906,7 +903,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			// Check for address overflow
 			max_ptr = (unsigned long)(ubase + offset + length - 1);
 			if (max_ptr < ubase) {
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv pointer address overflow\n", sc->id, chnl);
+				pr_err("fpga:%d chnl:%d, recv pointer address overflow\n", sc->id, chnl);
 				overflow = length;
 				length = 0;
 			}
@@ -1002,7 +999,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			break;
 
 		default: 
-			printk(KERN_ERR "riffa: fpga:%d chnl:%d, received unknown msg: %08x\n", sc->id, chnl, msg);
+			pr_err("fpga:%d chnl:%d, received unknown msg: %08x\n", sc->id, chnl, msg);
 			break;
 		}
 	}
@@ -1018,22 +1015,22 @@ static inline long chnl_recv_wrapcheck(struct fpga_state * sc, int chnl,
 
 	// Validate the parameters.
 	if (chnl >= sc->num_chnls || chnl < 0) {
-		printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv channel invalid!\n", sc->id, chnl);
+		pr_info("fpga:%d chnl:%d, recv channel invalid!\n", sc->id, chnl);
 		return -EINVAL;
 	}
 	if (len == 0) {
 		// Nowhere to receive: rejected without touching the channel (as Windows)
-		printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv with zero capacity\n", sc->id, chnl);
+		pr_info("fpga:%d chnl:%d, recv with zero capacity\n", sc->id, chnl);
 		return -EINVAL;
 	}
 	if (udata & 0x3) {
-		printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv user buffer must be 32 bit word aligned!\n", sc->id, chnl);
+		pr_info("fpga:%d chnl:%d, recv user buffer must be 32 bit word aligned!\n", sc->id, chnl);
 		return -EINVAL;
 	}
 
 	// Ensure no simultaneous operations from several threads
 	if (test_and_set_bit(CHNL_FLAG_BUSY, &sc->recv[chnl]->flags) != 0) {
-		printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv conflict between threads!\n", sc->id, chnl);
+		pr_err("fpga:%d chnl:%d, recv conflict between threads!\n", sc->id, chnl);
 		return -EBUSY;
 	}
 	set_active(sc->recv[chnl], 1);
@@ -1047,7 +1044,7 @@ static inline long chnl_recv_wrapcheck(struct fpga_state * sc, int chnl,
 	return ret;
 }
 
-/**
+/*
  * Writes data to the FPGA channel specified. Will block until all the data is 
  * sent to the FPGA unless a non-zero timeout is configured. If timeout is non-
  * zero, then the function will block until all data is sent or when the timeout
@@ -1136,7 +1133,7 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 			if (transfer_ended(sc, gen)) {
 				// The reset stopped the FPGA (after the grace period), or the
 				// device is gone: safe to release
-				printk(KERN_INFO "riffa: fpga:%d chnl:%d, send aborted by a reset or device removal\n", sc->id, chnl);
+				pr_info("fpga:%d chnl:%d, send aborted by a reset or device removal\n", sc->id, chnl);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)(sent>>2);
@@ -1156,7 +1153,7 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 			if (tymeout == 0) {
 				// As Windows until the per-stream cancel: the buffer is released
 				// even if the FPGA is still reading it
-				printk(KERN_ERR "riffa: fpga:%d chnl:%d, send timed out\n", sc->id, chnl);
+				pr_err("fpga:%d chnl:%d, send timed out\n", sc->id, chnl);
 				schedule_work(&sc->gone_work);	// a vanished device also looks like this
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
@@ -1195,10 +1192,9 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 			d->map = NULL;
 			DEBUG_MSG(KERN_INFO "riffa: fpga:%d chnl:%d, sent %d words\n", sc->id, chnl, (unsigned int)(sent>>2));
 			return (long)(sent>>2);
-			break;
 
 		default: 
-			printk(KERN_ERR "riffa: fpga:%d chnl:%d, received unknown msg: %08x\n", sc->id, chnl, msg);
+			pr_err("fpga:%d chnl:%d, received unknown msg: %08x\n", sc->id, chnl, msg);
 			break;
 		}
 	}
@@ -1217,11 +1213,11 @@ static inline long chnl_send_wrapcheck(struct fpga_state * sc, int chnl,
 
 	// Validate the parameters.
 	if (chnl >= sc->num_chnls || chnl < 0) {
-		printk(KERN_INFO "riffa: fpga:%d chnl:%d, send channel invalid!\n", sc->id, chnl);
+		pr_info("fpga:%d chnl:%d, send channel invalid!\n", sc->id, chnl);
 		return -EINVAL;
 	}
 	if (last > 1) {
-		printk(KERN_INFO "riffa: fpga:%d chnl:%d, send last must be 0 or 1\n", sc->id, chnl);
+		pr_info("fpga:%d chnl:%d, send last must be 0 or 1\n", sc->id, chnl);
 		return -EINVAL;
 	}
 	// Nothing to send: done without touching the FPGA (as Windows; before the
@@ -1230,17 +1226,17 @@ static inline long chnl_send_wrapcheck(struct fpga_state * sc, int chnl,
 		return 0;
 	max_ptr = (unsigned long)(udata + length - 1);
 	if (max_ptr < udata) {
-		printk(KERN_ERR "riffa: fpga:%d chnl:%d, send pointer address overflow\n", sc->id, chnl);
+		pr_err("fpga:%d chnl:%d, send pointer address overflow\n", sc->id, chnl);
 		return -EINVAL;
 	}
 	if (udata & 0x3) {
-		printk(KERN_INFO "riffa: fpga:%d chnl:%d, send user buffer must be 32 bit word aligned!\n", sc->id, chnl);
+		pr_info("fpga:%d chnl:%d, send user buffer must be 32 bit word aligned!\n", sc->id, chnl);
 		return -EINVAL;
 	}
 
 	// Ensure no simultaneous operations from several threads
 	if (test_and_set_bit(CHNL_FLAG_BUSY, &sc->send[chnl]->flags) != 0) {
-		printk(KERN_ERR "riffa: fpga:%d chnl:%d, send conflict between threads!\n", sc->id, chnl);
+		pr_err("fpga:%d chnl:%d, send conflict between threads!\n", sc->id, chnl);
 		return -EBUSY;
 	}
 	set_active(sc->send[chnl], 1);
@@ -1254,7 +1250,7 @@ static inline long chnl_send_wrapcheck(struct fpga_state * sc, int chnl,
 	return ret;
 }
 
-/**
+/*
  * Populates the fpga_info struct with the current FPGA state information. On 
  * success, returns 0. On error, returns a negative value. 
  */
@@ -1357,8 +1353,8 @@ static void mark_gone(struct fpga_state * sc)
 {
 	if (cmpxchg(&sc->present, 1, 0) != 1)
 		return;
-	smp_mb();
-	printk(KERN_ERR "riffa: fpga:%d, device is gone (not responding); I/O fails until it is removed or rescanned\n", sc->id);
+	smp_mb();	// present = 0 visible before the transfers are ended and their waiters woken
+	pr_err("fpga:%d, device is gone (not responding); I/O fails until it is removed or rescanned\n", sc->id);
 	end_transfers(sc);
 }
 
@@ -1395,7 +1391,7 @@ static void watchdog_fn(struct work_struct * work)
 		schedule_delayed_work(&sc->watchdog, msecs_to_jiffies(RIFFA_WATCHDOG_MS));
 }
 
-/**
+/*
  * Resets the driver for the specified FPGA. The fpga_state struct for all 
  * channels will be reset as will the FPGA itself. Returns 0, or -EINVAL if
  * the id is not valid.
@@ -1507,7 +1503,7 @@ static void reload_fn(struct work_struct * work)
 	struct pci_dev * found;
 	int i;
 
-	printk(KERN_INFO "riffa: reloading device %04x:%02x:%02x.%d\n", r->domain, r->busnr,
+	pr_info("reloading device %04x:%02x:%02x.%d\n", r->domain, r->busnr,
 		PCI_SLOT(r->devfn), PCI_FUNC(r->devfn));
 	pci_lock_rescan_remove();
 	found = pci_get_domain_bus_and_slot(r->domain, r->busnr, r->devfn);
@@ -1528,13 +1524,13 @@ static void reload_fn(struct work_struct * work)
 		pci_unlock_rescan_remove();
 		if (found != NULL) {
 			pci_dev_put(found);
-			printk(KERN_INFO "riffa: device %04x:%02x:%02x.%d found again after reload\n", r->domain,
+			pr_info("device %04x:%02x:%02x.%d found again after reload\n", r->domain,
 				r->busnr, PCI_SLOT(r->devfn), PCI_FUNC(r->devfn));
 			break;
 		}
 	}
 	if (i == RIFFA_RELOAD_TRIES)
-		printk(KERN_ERR "riffa: device %04x:%02x:%02x.%d not found after reload; rescan the bus when it is ready (echo 1 > /sys/bus/pci/rescan)\n",
+		pr_err("device %04x:%02x:%02x.%d not found after reload; rescan the bus when it is ready (echo 1 > /sys/bus/pci/rescan)\n",
 			r->domain, r->busnr, PCI_SLOT(r->devfn), PCI_FUNC(r->devfn));
 	kfree(r);
 }
@@ -1543,10 +1539,8 @@ static void schedule_reload(struct fpga_state * sc)
 {
 	struct riffa_reload * r = kzalloc(sizeof(*r), GFP_KERNEL);
 
-	if (r == NULL) {
-		printk(KERN_ERR "riffa: fpga:%d, no memory for the requested reload\n", sc->id);
+	if (r == NULL)
 		return;
-	}
 	INIT_WORK(&r->work, reload_fn);
 	r->dev = pci_dev_get(sc->dev);
 	r->domain = pci_domain_nr(sc->dev->bus);
@@ -1601,7 +1595,7 @@ static inline int fpga_lock(long id, struct file *filp)
 	if (sc->lockedFile == NULL)
 	{
 		sc->lockedFile = filp;
-		atomic_set(&fst->fpga_id,id);
+		atomic_set(&fst->fpga_id, id);
 	}
 	else
 		status = -1;
@@ -1631,7 +1625,7 @@ static inline int fpga_unlock(long id, struct file *filp)
 	if (sc->lockedFile == filp)
 	{
 		sc->lockedFile = NULL;
-		atomic_set(&fst->fpga_id,-1);
+		atomic_set(&fst->fpga_id, -1);
 	}
 	else
 		status = -1;
@@ -1640,7 +1634,7 @@ static inline int fpga_unlock(long id, struct file *filp)
 	return status;
 }
 
-/**
+/*
  * Main entry point for reading and writing on the device. Return value depends 
  * on ioctlnum and expected behavior. See code for details.
  */
@@ -1655,8 +1649,8 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 
 	switch (ioctlnum) {
 	case IOCTL_SEND:
-		if (copy_from_user(&io, (void *)ioctlparam, sizeof(fpga_chnl_io))) {
-			printk(KERN_ERR "riffa: cannot read ioctl user parameter.\n");
+		if (copy_from_user(&io, (void __user *)ioctlparam, sizeof(fpga_chnl_io))) {
+			pr_err("cannot read ioctl user parameter.\n");
 			return -EFAULT;
 		}
 		if ((sc = fpga_get(io.id, &err)) == NULL)
@@ -1664,13 +1658,13 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 		if (locked_by_other(sc, filp))
 			ret = -EACCES;
 		else
-			ret = chnl_send_wrapcheck(sc, io.chnl, io.data, io.len, io.offset,
+			ret = chnl_send_wrapcheck(sc, io.chnl, (const char __user *)io.data, io.len, io.offset,
 					io.last, io.timeout);
 		fpga_put(sc);
 		return ret;
 	case IOCTL_RECV:
-		if (copy_from_user(&io, (void *)ioctlparam, sizeof(fpga_chnl_io))) {
-			printk(KERN_ERR "riffa: cannot read ioctl user parameter.\n");
+		if (copy_from_user(&io, (void __user *)ioctlparam, sizeof(fpga_chnl_io))) {
+			pr_err("cannot read ioctl user parameter.\n");
 			return -EFAULT;
 		}
 		if ((sc = fpga_get(io.id, &err)) == NULL)
@@ -1678,13 +1672,13 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 		if (locked_by_other(sc, filp))
 			ret = -EACCES;
 		else
-			ret = chnl_recv_wrapcheck(sc, io.chnl, io.data, io.len, io.timeout);
+			ret = chnl_recv_wrapcheck(sc, io.chnl, (char __user *)io.data, io.len, io.timeout);
 		fpga_put(sc);
 		return ret;
 	case IOCTL_LIST:
 		list_fpgas(&list);
-		if (copy_to_user((void *)ioctlparam, &list, sizeof(fpga_info_list))) {
-			printk(KERN_ERR "riffa: cannot write ioctl user parameter.\n");
+		if (copy_to_user((void __user *)ioctlparam, &list, sizeof(fpga_info_list))) {
+			pr_err("cannot write ioctl user parameter.\n");
 			return -EFAULT;
 		}
 		return 0;
@@ -1700,7 +1694,6 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 		return reload_request((long)ioctlparam, filp);
 	default:
 		return -ENOTTY;
-		break;
 	}
 	return 0;
 }
@@ -1727,7 +1720,7 @@ static int fpga_close(struct inode* inode, struct file* filp)
 				must_reset = 1;
 			}
 			else
-				printk(KERN_WARNING "Riffa device file lock not matching with fpga lock. System might not respond properly\n");
+				pr_warn("Riffa device file lock not matching with fpga lock. System might not respond properly\n");
 			mutex_unlock(&(sc->lock));
 
 			if (must_reset)
@@ -1752,7 +1745,7 @@ static int fpga_open(struct inode* inode, struct file *filp)
 {
 	struct file_state* fst;
 
-	fst = (struct file_state*)kmalloc(sizeof(struct file_state), GFP_KERNEL);
+	fst = kmalloc(sizeof(struct file_state), GFP_KERNEL);
 	if (fst == NULL)
 		return -ENOMEM;
 	atomic_set(&fst->fpga_id,-1);
@@ -1765,18 +1758,18 @@ static int fpga_open(struct inode* inode, struct file *filp)
 // PCI DRIVER HANDLERS
 ///////////////////////////////////////////////////////
 
-/**
+/*
  * Allocates and initializes chnl_dir structs for each channel. Returns the 
  * number of chnl_dir structs allocated.
  */
-static inline int __devinit allocate_chnls(struct pci_dev *dev, struct fpga_state * sc) 
+static inline int allocate_chnls(struct pci_dev *dev, struct fpga_state * sc)
 {
 	int i;
 	dma_addr_t hw_addr;
 
 	for (i = 0; i < sc->num_chnls; ++i) {
 		// Allocate the recv struct
-		sc->recv[i] = (struct chnl_dir *) kzalloc(sizeof(struct chnl_dir), GFP_KERNEL);
+		sc->recv[i] = kzalloc(sizeof(struct chnl_dir), GFP_KERNEL);
 		if (sc->recv[i] == NULL)
 			return i;
 		sc->recv[i]->flags = 0;
@@ -1790,7 +1783,7 @@ static inline int __devinit allocate_chnls(struct pci_dev *dev, struct fpga_stat
 		}
 
 		// Allocate the send struct
-		sc->send[i] = (struct chnl_dir *) kzalloc(sizeof(struct chnl_dir), GFP_KERNEL);
+		sc->send[i] = kzalloc(sizeof(struct chnl_dir), GFP_KERNEL);
 		if (sc->send[i] == NULL) {
 			pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr, 
 					(dma_addr_t)sc->recv[i]->buf_hw_addr);
@@ -1822,9 +1815,9 @@ static void free_chnls(struct pci_dev *dev, struct fpga_state * sc)
 	int i;
 
 	for (i = 0; i < sc->num_chnls; ++i) {
-		pci_free_consistent(dev, sc->sg_buf_size, sc->send[i]->buf_addr, 
+		pci_free_consistent(dev, sc->sg_buf_size, sc->send[i]->buf_addr,
 				(dma_addr_t)sc->send[i]->buf_hw_addr);
-		pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr, 
+		pci_free_consistent(dev, sc->sg_buf_size, sc->recv[i]->buf_addr,
 				(dma_addr_t)sc->recv[i]->buf_hw_addr);
 		kfree(sc->send[i]);
 		kfree(sc->recv[i]);
@@ -1833,12 +1826,12 @@ static void free_chnls(struct pci_dev *dev, struct fpga_state * sc)
 	kfree(sc->send);
 }
 
-/**
+/*
  * Called by the OS when the device is ready for access. Returns 0 on success,
  * negative value on failure. Every failure undoes the steps before it, in
  * reverse order.
  */
-static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id *id) 
+static int fpga_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
 	int i;
 	int j;
@@ -1853,7 +1846,7 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	// Setup the PCIe device.
 	error = pci_enable_device(dev);
 	if (error < 0) {
-		printk(KERN_ERR "riffa: pci_enable_device returned %d\n", error);
+		pr_err("pci_enable_device returned %d\n", error);
 		return (-ENODEV);
 	}
 
@@ -1865,14 +1858,13 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	if (!error)
 		error = pci_set_consistent_dma_mask(dev, DMA_BIT_MASK(64));
 	if (error) {
-		printk(KERN_ERR "riffa: cannot set 64 bit DMA mode\n");
+		pr_err("cannot set 64 bit DMA mode\n");
 		goto err_disable;
 	}
 
 	// Allocate device structure.
 	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
 	if (sc == NULL) {
-		printk(KERN_ERR "riffa: not enough memory to allocate sc\n");
 		error = -ENOMEM;
 		goto err_disable;
 	}
@@ -1889,14 +1881,14 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	sc->vendor_id = dev->vendor;
 	sc->device_id = dev->device;
 	sc->dev = dev;
-	printk(KERN_INFO "riffa: found FPGA with name: %s\n", sc->name);
-	printk(KERN_INFO "riffa: vendor id: 0x%04X\n", sc->vendor_id);
-	printk(KERN_INFO "riffa: device id: 0x%04X\n", sc->device_id);
+	pr_info("found FPGA with name: %s\n", sc->name);
+	pr_info("vendor id: 0x%04X\n", sc->vendor_id);
+	pr_info("device id: 0x%04X\n", sc->device_id);
 
 	// Setup the BAR memory regions
 	error = pci_request_regions(dev, sc->name);
 	if (error < 0) {
-		printk(KERN_ERR "riffa: pci_request_regions returned error: %d\n", error);
+		pr_err("pci_request_regions returned error: %d\n", error);
 		error = -ENODEV;
 		goto err_free_sc;
 	}
@@ -1905,16 +1897,16 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	sc->bar0_addr = pci_resource_start(dev, 0);
 	sc->bar0_len = pci_resource_len(dev, 0);
 	sc->bar0_flags = pci_resource_flags(dev, 0);
-	printk(KERN_INFO "riffa: BAR 0 address: %llx\n", sc->bar0_addr);
-	printk(KERN_INFO "riffa: BAR 0 length: %lld bytes\n", sc->bar0_len);
+	pr_info("BAR 0 address: %llx\n", sc->bar0_addr);
+	pr_info("BAR 0 length: %lld bytes\n", sc->bar0_len);
 	if (sc->bar0_len != 1024) {
-		printk(KERN_ERR "riffa: BAR 0 incorrect length\n");
+		pr_err("BAR 0 incorrect length\n");
 		error = -ENODEV;
 		goto err_release;
 	}
 	sc->bar0 = ioremap(sc->bar0_addr, sc->bar0_len);
 	if (!sc->bar0) {
-		printk(KERN_ERR "riffa: could not ioremap BAR 0\n");
+		pr_err("could not ioremap BAR 0\n");
 		error = -ENODEV;
 		goto err_release;
 	}
@@ -1922,7 +1914,7 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	// Setup MSI interrupts (the handler is registered once the channel state exists)
 	error = pci_enable_msi(dev);
 	if (error != 0) {
-		printk(KERN_ERR "riffa: pci_enable_msi returned error: %d\n", error);
+		pr_err("pci_enable_msi returned error: %d\n", error);
 		goto err_unmap;
 	}
 
@@ -1934,16 +1926,16 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	if (!error)
 		error = pcie_capability_read_word(dev, PCI_EXP_LNKCTL, &lnkctl_result);
 	if (error != 0) {
-		printk(KERN_ERR "riffa: pcie_capability_read_word returned error: %d\n", error);
+		pr_err("pcie_capability_read_word returned error: %d\n", error);
 		error = pcibios_err_to_errno(error);
 		goto err_msi;
 	}
 	sc->saved_devctl = devctl_result;
 	sc->saved_devctl2 = devctl2_result;
 	sc->saved_lnkctl = lnkctl_result;
-	printk(KERN_INFO "riffa: PCIE_EXP_DEVCTL register: %x\n", devctl_result);
-	printk(KERN_INFO "riffa: PCIE_EXP_DEVCTL2 register: %x\n", devctl2_result);
-	printk(KERN_INFO "riffa: PCIE_EXP_LNKCTL register: %x\n", lnkctl_result);
+	pr_info("PCIE_EXP_DEVCTL register: %x\n", devctl_result);
+	pr_info("PCIE_EXP_DEVCTL2 register: %x\n", devctl2_result);
+	pr_info("PCIE_EXP_LNKCTL register: %x\n", lnkctl_result);
 
 	// Set extended tag bit, IDO bits, RCB to 128
 	error = pcie_capability_set_word(dev, PCI_EXP_DEVCTL, PCI_EXP_DEVCTL_EXT_TAG);
@@ -1953,7 +1945,7 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	if (!error)
 		error = pcie_capability_set_word(dev, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_RCB);
 	if (error != 0) {
-		printk(KERN_ERR "riffa: pcie_capability_set_word returned error: %d\n", error);
+		pr_err("pcie_capability_set_word returned error: %d\n", error);
 		error = pcibios_err_to_errno(error);
 		goto err_cfg;
 	}
@@ -1963,48 +1955,48 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	sc->num_chnls = ((reg>>0) & 0xF);
 	sc->num_sg = SG_ELEMS*((reg>>19) & 0xF);
 	sc->sg_buf_size = SG_BUF_SIZE*((reg>>19) & 0xF);
-	printk(KERN_INFO "riffa: number of channels: %d\n", ((reg>>0) & 0xF));
-	printk(KERN_INFO "riffa: bus interface width: %d\n", ((reg>>19) & 0xF)<<5);
-	printk(KERN_INFO "riffa: bus master enabled: %d\n", ((reg>>4) & 0x1));
-	printk(KERN_INFO "riffa: negotiated link width: %d\n", ((reg>>5) & 0x3F));
-	printk(KERN_INFO "riffa: negotiated link rate: %d MTs\n", ((reg>>11) & 0x3)*2500);
-	printk(KERN_INFO "riffa: max downstream payload: %d bytes\n", 128<<((reg>>13) & 0x7) );
-	printk(KERN_INFO "riffa: max upstream payload: %d bytes\n", 128<<((reg>>16) & 0x7) );
+	pr_info("number of channels: %d\n", ((reg>>0) & 0xF));
+	pr_info("bus interface width: %d\n", ((reg>>19) & 0xF)<<5);
+	pr_info("bus master enabled: %d\n", ((reg>>4) & 0x1));
+	pr_info("negotiated link width: %d\n", ((reg>>5) & 0x3F));
+	pr_info("negotiated link rate: %d MTs\n", ((reg>>11) & 0x3)*2500);
+	pr_info("max downstream payload: %d bytes\n", 128<<((reg>>13) & 0x7));
+	pr_info("max upstream payload: %d bytes\n", 128<<((reg>>16) & 0x7));
 
 	error = -ENODEV;
 	if (((reg>>4) & 0x1) != 1) {
-		printk(KERN_ERR "riffa: bus master not enabled!\n");
+		pr_err("bus master not enabled!\n");
 		goto err_cfg;
 	}
 
 	if (((reg>>5) & 0x3F) == 0 || ((reg>>11) & 0x3) == 0) {
-		printk(KERN_ERR "riffa: bad link parameters!\n");
+		pr_err("bad link parameters!\n");
 		goto err_cfg;
 	}
 
 	if ((reg & 0xF) == 0 || (reg & 0xF) > MAX_CHNLS) {
-		printk(KERN_ERR "riffa: bad number of channels!\n");
+		pr_err("bad number of channels!\n");
 		goto err_cfg;
 	}
 
 	if (((reg>>19) & 0xF) == 0 || ((reg>>19) & 0xF) > MAX_BUS_WIDTH_PARAM) {
-		printk(KERN_ERR "riffa: bad bus width!\n");
+		pr_err("bad bus width!\n");
 		goto err_cfg;
 	}
 
 	// Create chnl_dir structs.
 	error = -ENOMEM;
-	sc->recv = (struct chnl_dir **) kzalloc(sc->num_chnls*sizeof(struct chnl_dir*), GFP_KERNEL);  
-	sc->send = (struct chnl_dir **) kzalloc(sc->num_chnls*sizeof(struct chnl_dir*), GFP_KERNEL);  
+	sc->recv = kcalloc(sc->num_chnls, sizeof(struct chnl_dir *), GFP_KERNEL);
+	sc->send = kcalloc(sc->num_chnls, sizeof(struct chnl_dir *), GFP_KERNEL);
 	if (sc->recv == NULL || sc->send == NULL) {
-		printk(KERN_ERR "riffa: not enough memory to allocate chnl_dir arrays\n");
+		pr_err("not enough memory to allocate chnl_dir arrays\n");
 		sc->num_chnls = 0;
 		goto err_chnls;
 	}
 	j = allocate_chnls(dev, sc);
 	if (j < sc->num_chnls) {
 		sc->num_chnls = j;
-		printk(KERN_ERR "riffa: not enough memory to allocate chnl_dir structs\n");
+		pr_err("not enough memory to allocate chnl_dir structs\n");
 		goto err_chnls;
 	}
 
@@ -2012,18 +2004,18 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	sc->spill_buf_addr = pci_alloc_consistent(dev, SPILL_BUF_SIZE, &hw_addr);
 	sc->spill_buf_hw_addr = hw_addr;
 	if (sc->spill_buf_addr == NULL) {
-		printk(KERN_ERR "riffa: not enough memory to allocate spill buffer\n");
+		pr_err("not enough memory to allocate spill buffer\n");
 		goto err_chnls;
 	}
 
 	// Request an interrupt, now that everything the handler uses exists
 	error = request_irq(dev->irq, intrpt_handler, IRQF_SHARED, sc->name, sc);
 	if (error != 0) {
-		printk(KERN_ERR "riffa: request_irq(%d) returned error: %d\n", dev->irq, error);
+		pr_err("request_irq(%d) returned error: %d\n", dev->irq, error);
 		goto err_spill;
 	}
 	sc->irq = dev->irq;
-	printk(KERN_INFO "riffa: MSI setup on irq %d\n", dev->irq);
+	pr_info("MSI setup on irq %d\n", dev->irq);
 
 	// Reset the FPGA again: clears any interrupt state left from before the
 	// handler was registered (a skipped interrupt would stall later ones)
@@ -2043,12 +2035,12 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	}
 	mutex_unlock(&fpgas_mutex);
 	if (sc->id == -1) {
-		printk(KERN_ERR "riffa: could not save FPGA information, %d is limit.\n", NUM_FPGAS);
+		pr_err("could not save FPGA information, %d is limit.\n", NUM_FPGAS);
 		pci_set_drvdata(dev, NULL);
 		error = -ENOMEM;
 		goto err_irq;
 	}
-	printk(KERN_INFO "riffa: saved FPGA with id: %d\n", sc->id);
+	pr_info("saved FPGA with id: %d\n", sc->id);
 	schedule_delayed_work(&sc->watchdog, msecs_to_jiffies(RIFFA_WATCHDOG_MS));
 
 	return 0;
@@ -2056,7 +2048,7 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 err_irq:
 	free_irq(dev->irq, sc);
 err_spill:
-	pci_free_consistent(dev, SPILL_BUF_SIZE, sc->spill_buf_addr, 
+	pci_free_consistent(dev, SPILL_BUF_SIZE, sc->spill_buf_addr,
 			(dma_addr_t)sc->spill_buf_hw_addr);
 err_chnls:
 	free_chnls(dev, sc);
@@ -2077,10 +2069,10 @@ err_disable:
 	return error;
 }
 
-/**
+/*
  * Called when the device is unloaded.
  */
-static void __devexit fpga_remove(struct pci_dev *dev) 
+static void fpga_remove(struct pci_dev *dev)
 {
 	struct fpga_state * sc;
 
@@ -2094,7 +2086,7 @@ static void __devexit fpga_remove(struct pci_dev *dev)
 		// (with the grace period) stops its DMA first; if it is gone, nothing
 		// can reach memory any more
 		WRITE_ONCE(sc->present, 0);
-		smp_mb();
+		smp_mb();	// present = 0 visible before the reset and before the transfers are ended
 		if (pci_device_is_present(dev))
 			reset_fpga(sc);
 		else
@@ -2178,7 +2170,7 @@ static struct pci_driver fpga_driver = {
 	.name		= DEVICE_NAME,
 	.id_table	= fpga_ids,
 	.probe		= fpga_probe,
-	.remove		= __devexit_p(fpga_remove),
+	.remove		= fpga_remove,
 	.shutdown	= fpga_shutdown,
 	.err_handler	= &fpga_err_handler,
 };
@@ -2190,7 +2182,7 @@ static const struct file_operations fpga_fops = {
 	.release		= fpga_close
 };
 
-/**
+/*
  * Called to initialize the PCI device. The character device comes first and the
  * PCI driver last, so that probe never runs for a module that fails to load;
  * every failure undoes the steps before it.
@@ -2206,7 +2198,7 @@ static int __init fpga_init(void)
 
 	error = register_chrdev(MAJOR_NUM, DEVICE_NAME, &fpga_fops);
 	if (error < 0) {
-		printk(KERN_ERR "riffa: register_chrdev returned %d\n", error);
+		pr_err("register_chrdev returned %d\n", error);
 		return (error);
 	}
 
@@ -2218,7 +2210,7 @@ static int __init fpga_init(void)
 
 	if (IS_ERR(mymodule_class)) {
 		error = PTR_ERR(mymodule_class);
-		printk(KERN_ERR "riffa: class_create() returned %d\n", error);
+		pr_err("class_create() returned %d\n", error);
 		goto err_chrdev;
 	}
 
@@ -2226,7 +2218,7 @@ static int __init fpga_init(void)
 	cdev = device_create(mymodule_class, NULL, devt, "%s", DEVICE_NAME);
 	if (IS_ERR(cdev)) {
 		error = PTR_ERR(cdev);
-		printk(KERN_ERR "riffa: device_create() returned %d\n", error);
+		pr_err("device_create() returned %d\n", error);
 		goto err_class;
 	}
 
@@ -2238,7 +2230,7 @@ static int __init fpga_init(void)
 
 	error = pci_register_driver(&fpga_driver);
 	if (error != 0) {
-		printk(KERN_ERR "riffa: pci_module_register returned %d\n", error);
+		pr_err("pci_module_register returned %d\n", error);
 		goto err_wq;
 	}
 
@@ -2252,10 +2244,10 @@ err_class:
 	class_destroy(mymodule_class);
 err_chrdev:
 	unregister_chrdev(MAJOR_NUM, DEVICE_NAME);
-	return (error);
+	return error;
 }
 
-/**
+/*
  * Called to destroy the PCI device (reverse order of fpga_init).
  */
 static void __exit fpga_exit(void)
