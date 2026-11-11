@@ -87,6 +87,11 @@ MODULE_AUTHOR("Matt Jacobsen, Patrick Lai");
 #define RIFFA_NAME_REG_OFF 0xF		// FPGA name register: read by the watchdog
 #define RIFFA_WATCHDOG_MS 1000		// watchdog period (as Windows)
 #define RIFFA_RELOAD_TRIES 20		// reload: bus rescans, 1 s apart, until the reprogrammed FPGA is back
+#define CANCEL_REG_OFF 0xF		// written: bit 0 cancels the channel's send, bit 1 its recv
+#define CAPS_REG_OFF 0x0		// read (channel 0), only if the INFO register announces it
+#define RIFFA_INFO_HAS_CAPS 0x80000000	// INFO register: the FPGA has a capability register
+#define RIFFA_CAP_CANCEL 0x1		// capability: per-channel transfer cancel
+#define RIFFA_CANCEL_WAIT_MS 100	// wait for a cancelled transfer to end, then reset the FPGA
 
 // User memory of one transfer (send buffer, or the region of one recv
 // transaction), pinned and mapped as a whole until the transfer is over.
@@ -155,6 +160,8 @@ struct fpga_state {
 	struct work_struct gone_work;	// checks whether the device is still there (see gone_check)
 	struct delayed_work watchdog;	// periodic NAME read, as the Windows driver
 	int reload_requested;		// the lock owner asked for a reload at its close (under lock)
+	unsigned int caps;		// capability register of the FPGA (0 if it has none)
+	int has_cancel;			// transfers are cancelled one by one (caps, or the cancel parameter)
 };
 
 struct file_state {
@@ -168,6 +175,15 @@ static atomic_t used_fpgas[NUM_FPGAS];
 static struct fpga_state * fpgas[NUM_FPGAS];
 static DEFINE_MUTEX(fpgas_mutex);	// protects used_fpgas/fpgas against remove
 static struct workqueue_struct * riffa_wq;	// device reloads (drained before the module unloads)
+
+// Cancel of single transfers (timeout or killed process in the middle of one):
+// auto = if the FPGA announces it, on / off = forced. Without it the FPGA is reset.
+static char * cancel = "auto";
+module_param(cancel, charp, 0444);
+MODULE_PARM_DESC(cancel, "per-channel transfer cancel: auto (default), on, off");
+static unsigned int cancel_wait_ms = RIFFA_CANCEL_WAIT_MS;
+module_param(cancel_wait_ms, uint, 0644);
+MODULE_PARM_DESC(cancel_wait_ms, "time to wait for a cancelled transfer to end, in ms");
 
 ///////////////////////////////////////////////////////
 // MEMORY ALLOCATION & HELPER FUNCTIONS
@@ -468,11 +484,14 @@ static inline void process_intr_vector(struct fpga_state * sc, int off,
 		// New TX (PC receive) transaction.
 		if (vect & (1<<((5*i)+0))) { 
 			recv = 1; 
-			// Read the offset/last and length
+			// Read the offset/last and length, with the channel lock held:
+			// reading the length makes this transaction the one a cancel
+			// ends, and the cancel of the previous one must not be written
+			// after that (see chnl_cancel)
+			spin_lock(&sc->recv[chnl]->lock);
 			offlast = read_reg(sc, CHNL_REG(chnl, TX_OFFLAST_REG_OFF));
 			len = read_reg(sc, CHNL_REG(chnl, TX_LEN_REG_OFF));
 			// Keep track of this transaction
-			spin_lock(&sc->recv[chnl]->lock);
 			sc->recv[chnl]->txn_offlast = offlast;
 			sc->recv[chnl]->txn_len = len;
 			record_event(sc, chnl, 1, sc->recv[chnl], EV_TXN);
@@ -800,6 +819,86 @@ static inline int write_send_start(struct fpga_state * sc, int chnl, int gen,
 }
 
 /*
+ * Ends the transfer of a channel direction that the FPGA may still be moving:
+ * tells the FPGA to cancel it and waits for its done. Until then the FPGA can
+ * access the user buffer, so the wait is not interruptible (the caller may be a
+ * dying process) and the caller releases the buffer only afterwards.
+ * Returns 0 and the words moved if the transfer ended (cancelled, or completed
+ * meanwhile), 1 if a reset or the removal of the device ended it, -1 if the
+ * FPGA has no cancel or did not answer: the caller must reset the FPGA.
+ */
+static int chnl_cancel(struct fpga_state * sc, int chnl, int is_recv, int gen,
+				unsigned int * words)
+{
+	struct chnl_dir * d = is_recv ? sc->recv[chnl] : sc->send[chnl];
+	unsigned long flags;
+	int ret = -1;
+
+	*words = 0;
+	spin_lock_irqsave(&d->lock, flags);
+	d->ev &= ~EV_SG_BUF_READ;	// no more lists for this transfer
+	if (transfer_ended(sc, gen)) {
+		spin_unlock_irqrestore(&d->lock, flags);
+		return 1;
+	}
+	if (READ_ONCE(sc->resetting)) {
+		// A reset is running: it ends this transfer and wakes this queue
+		spin_unlock_irqrestore(&d->lock, flags);
+		wait_event(d->waitq, transfer_ended(sc, gen));
+		return 1;
+	}
+	if (is_recv && !(d->ev & EV_TXN_DONE) && (d->ev & (EV_TXN | EV_TXN_LEN))) {
+		// A later transaction was already announced: this one is over
+		spin_unlock_irqrestore(&d->lock, flags);
+		return 0;
+	}
+	if (!(d->ev & EV_TXN_DONE)) {
+		if (!sc->has_cancel) {
+			spin_unlock_irqrestore(&d->lock, flags);
+			return -1;
+		}
+		// Under the lock: the interrupt handler cannot acknowledge the next
+		// receive transaction between the check above and this write (the
+		// cancel would end that one instead)
+		write_reg(sc, CHNL_REG(chnl, CANCEL_REG_OFF), is_recv ? 2 : 1);
+	}
+	spin_unlock_irqrestore(&d->lock, flags);
+
+	wait_event_timeout(d->waitq, (READ_ONCE(d->ev) & EV_TXN_DONE) || transfer_ended(sc, gen),
+		msecs_to_jiffies(cancel_wait_ms) + 1);
+
+	spin_lock_irqsave(&d->lock, flags);
+	d->ev &= ~EV_SG_BUF_READ;
+	if (d->ev & EV_TXN_DONE) {
+		d->ev &= ~EV_TXN_DONE;
+		*words = d->done_len;
+		ret = 0;
+	} else if (transfer_ended(sc, gen)) {
+		ret = 1;
+	}
+	spin_unlock_irqrestore(&d->lock, flags);
+	if (ret == -1)
+		pr_err("fpga:%d chnl:%d, %s cancel not answered, resetting\n", sc->id, chnl, is_recv ? "recv" : "send");
+	return ret;
+}
+
+/*
+ * Stops a transfer the FPGA may still be moving, before its memory is
+ * released: cancels it, or resets the FPGA if that is not possible (the reset
+ * applies the grace period, as this transfer is active). Returns 1 and the
+ * words the FPGA moved if it was cancelled, 0 if a reset ended it.
+ */
+static int stop_transfer(struct fpga_state * sc, int chnl, int is_recv, int gen,
+				unsigned int * words)
+{
+	int ret = chnl_cancel(sc, chnl, is_recv, gen, words);
+
+	if (ret == -1)
+		reset_fpga(sc);
+	return ret == 0;
+}
+
+/*
  * Reads data from the FPGA. Will block until all the data is received from the
  * FPGA unless timeout is non-zero. If timeout is non-zero, the function will 
  * block until all the data is received or until the timeout expires. Received 
@@ -821,6 +920,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 	long err = 0;
 	unsigned int msg_type;
 	unsigned int msg;
+	unsigned int cwords;	// words of a cancelled transaction
 	int last = -1;
 	unsigned long long offset = 0;
 	unsigned long long length = 0;
@@ -863,11 +963,11 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				return -100 - (long)((total + recvd)>>2);
 			}
 			if (fatal_signal_pending(current)) {
-				// Killed (only fatal signals end a transfer): as Windows, a
-				// transfer the FPGA may still be moving is stopped by a reset
-				// (with the grace period) before its memory is released
-				if (dma_active)
-					reset_fpga(sc);
+				// Killed (only fatal signals end a transfer): a transfer the
+				// FPGA may still be moving is cancelled before its memory is
+				// released (not if its done was just taken: it is over)
+				if (dma_active && !(!nomsg && msg_type == EVENT_TXN_DONE))
+					stop_transfer(sc, chnl, 1, gen, &cwords);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -EINTR;
@@ -875,10 +975,12 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			if (!nomsg)
 				break;
 			if (tymeout == 0) {
-				// As Windows until the per-stream cancel: the buffer is released
-				// even if the FPGA is still writing it
 				pr_err("fpga:%d chnl:%d, recv timed out\n", sc->id, chnl);
 				schedule_work(&sc->gone_work);	// a vanished device also looks like this
+				// The FPGA may still be writing the buffer: cancel the
+				// transaction first; its done tells the words written
+				if (dma_active && stop_transfer(sc, chnl, 1, gen, &cwords))
+					recvd = (((unsigned long long)cwords)<<2);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)((total + recvd)>>2);
@@ -1069,6 +1171,7 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 	int num_sg;
 	unsigned int msg_type;
 	unsigned int msg;
+	unsigned int cwords;	// words of the cancelled send
 	unsigned long long sent = 0;
 	unsigned long long length = (((unsigned long long)len)<<2);
 	unsigned long long overflow = 0;
@@ -1140,11 +1243,11 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 				return -100 - (long)(sent>>2);
 			}
 			if (fatal_signal_pending(current)) {
-				// Killed (only fatal signals end a transfer): as Windows, a
-				// transfer the FPGA may still be moving is stopped by a reset
-				// (with the grace period) before its memory is released
-				if (dma_active)
-					reset_fpga(sc);
+				// Killed (only fatal signals end a transfer): a transfer the
+				// FPGA may still be moving is cancelled before its memory is
+				// released (not if its done was just taken: it is over)
+				if (dma_active && !(!nomsg && msg_type == EVENT_TXN_DONE))
+					stop_transfer(sc, chnl, 0, gen, &cwords);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -EINTR;
@@ -1152,10 +1255,12 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 			if (!nomsg)
 				break;
 			if (tymeout == 0) {
-				// As Windows until the per-stream cancel: the buffer is released
-				// even if the FPGA is still reading it
 				pr_err("fpga:%d chnl:%d, send timed out\n", sc->id, chnl);
 				schedule_work(&sc->gone_work);	// a vanished device also looks like this
+				// The FPGA may still be reading the buffer: cancel the send
+				// first; its done tells the words read
+				if (dma_active && stop_transfer(sc, chnl, 0, gen, &cwords))
+					sent = (((unsigned long long)cwords)<<2);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)(sent>>2);
@@ -1989,6 +2094,20 @@ static int fpga_probe(struct pci_dev *dev, const struct pci_device_id *id)
 		pr_err("bad bus width!\n");
 		goto err_cfg;
 	}
+
+	// Capabilities, on FPGAs that announce them (never read on the others)
+	sc->caps = 0;
+	if (reg & RIFFA_INFO_HAS_CAPS) {
+		sc->caps = read_reg(sc, CAPS_REG_OFF);
+		if (sc->caps == 0xFFFFFFFF)
+			sc->caps = 0;
+	}
+	sc->has_cancel = ((sc->caps & RIFFA_CAP_CANCEL) != 0);
+	if (strcmp(cancel, "on") == 0)
+		sc->has_cancel = 1;
+	else if (strcmp(cancel, "off") == 0)
+		sc->has_cancel = 0;
+	pr_info("capabilities: %08x, transfer cancel: %s\n", sc->caps, sc->has_cancel ? "yes" : "no");
 
 	// Create chnl_dir structs.
 	error = -ENOMEM;
