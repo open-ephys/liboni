@@ -66,6 +66,8 @@
 #include <asm/div64.h>
 #include <linux/mutex.h>
 #include <linux/delay.h>
+#include <linux/kref.h>
+#include <linux/workqueue.h>
 #include "riffa_driver.h"
 
 MODULE_LICENSE("Dual BSD/GPL");
@@ -85,6 +87,8 @@ MODULE_AUTHOR("Matt Jacobsen, Patrick Lai");
 
 #define CHNL_FLAG_BUSY 0
 #define RIFFA_RESET_GRACE_MS 100	// reset, wait, reset again when a transfer was active (as Windows)
+#define RIFFA_NAME_REG_OFF 0xF		// FPGA name register: read by the watchdog
+#define RIFFA_WATCHDOG_MS 1000		// watchdog period (as Windows)
 
 // User memory of one transfer (send buffer, or the region of one recv
 // transaction), pinned and mapped as a whole until the transfer is over.
@@ -146,6 +150,11 @@ struct fpga_state {
 	u16 saved_devctl;		// PCIe settings before probe, restored on remove
 	u16 saved_devctl2;
 	u16 saved_lnkctl;
+	struct kref ref;		// the struct is freed when the last reference goes
+	struct rw_semaphore io_sem;	// held for reading by every ioctl; remove takes it for writing
+	int present;			// 0 once the device is removed or gone: no register access, new I/O fails
+	struct work_struct gone_work;	// checks whether the device is still there (see gone_check)
+	struct delayed_work watchdog;	// periodic NAME read, as the Windows driver
 };
 
 struct file_state {
@@ -157,6 +166,7 @@ static struct class * mymodule_class;
 static dev_t devt;
 static atomic_t used_fpgas[NUM_FPGAS];
 static struct fpga_state * fpgas[NUM_FPGAS];
+static DEFINE_MUTEX(fpgas_mutex);	// protects used_fpgas/fpgas against remove
 
 ///////////////////////////////////////////////////////
 // MEMORY ALLOCATION & HELPER FUNCTIONS
@@ -524,9 +534,13 @@ static irqreturn_t intrpt_handler(int irq, void *dev_id)
 		vect0 = read_reg(sc, IRQ_REG0_OFF);
 		if (sc->num_chnls > 6)
 			vect1 = read_reg(sc, IRQ_REG1_OFF);
-		// All-ones: the device is gone or inside a reset; nothing to process
-		if (vect0 == 0xFFFFFFFF || vect1 == 0xFFFFFFFF)
+		// All-ones: the device is gone (or inside a reset); nothing to
+		// process. Whether it is gone is checked outside interrupt context.
+		if (vect0 == 0xFFFFFFFF || vect1 == 0xFFFFFFFF) {
+			if (READ_ONCE(sc->present))
+				schedule_work(&sc->gone_work);
 			return IRQ_HANDLED;
+		}
 
 		// Process the vector(s)
 		process_intr_vector(sc, 0, vect0);
@@ -724,6 +738,15 @@ static inline long timeout_to_jiffies(unsigned long long timeout)
 static void reset_fpga(struct fpga_state * sc);
 
 /*
+ * True when the transfer that started in generation gen must end: a reset
+ * happened, or the device was removed or is gone.
+ */
+static inline int transfer_ended(struct fpga_state * sc, int gen)
+{
+	return atomic_read(&sc->reset_gen) != gen || !READ_ONCE(sc->present);
+}
+
+/*
  * Register writes of a transfer happen under its channel-direction lock, only
  * while no reset is running and the transfer's generation is current (a reset
  * makes the FPGA forget the transfer; writing after it would start a new one,
@@ -737,7 +760,7 @@ static inline int write_sg_regs(struct fpga_state * sc, int chnl, int is_recv,
 	unsigned long flags;
 
 	spin_lock_irqsave(&d->lock, flags);
-	if (READ_ONCE(sc->resetting) || atomic_read(&sc->reset_gen) != gen) {
+	if (READ_ONCE(sc->resetting) || transfer_ended(sc, gen)) {
 		spin_unlock_irqrestore(&d->lock, flags);
 		return -1;
 	}
@@ -765,7 +788,7 @@ static inline int write_send_start(struct fpga_state * sc, int chnl, int gen,
 	unsigned long flags;
 
 	spin_lock_irqsave(&d->lock, flags);
-	if (READ_ONCE(sc->resetting) || atomic_read(&sc->reset_gen) != gen) {
+	if (READ_ONCE(sc->resetting) || transfer_ended(sc, gen)) {
 		spin_unlock_irqrestore(&d->lock, flags);
 		return -1;
 	}
@@ -825,12 +848,13 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 			prepare_to_wait(&d->waitq, &wait, TASK_KILLABLE);
 			// Another check before we schedule.
 			if ((nomsg = pop_event(d, &msg_type, &msg)) &&
-					atomic_read(&sc->reset_gen) == gen)
+					!transfer_ended(sc, gen))
 				tymeout = schedule_timeout(tymeout);
 			finish_wait(&d->waitq, &wait);
-			if (atomic_read(&sc->reset_gen) != gen) {
-				// The reset stopped the FPGA (after the grace period): safe to release
-				printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv aborted by a reset\n", sc->id, chnl);
+			if (transfer_ended(sc, gen)) {
+				// The reset stopped the FPGA (after the grace period), or the
+				// device is gone: safe to release
+				printk(KERN_INFO "riffa: fpga:%d chnl:%d, recv aborted by a reset or device removal\n", sc->id, chnl);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)(recvd>>2);
@@ -851,6 +875,7 @@ static inline long chnl_recv(struct fpga_state * sc, int chnl,
 				// As Windows until the per-stream cancel: the buffer is released
 				// even if the FPGA is still writing it
 				printk(KERN_ERR "riffa: fpga:%d chnl:%d, recv timed out\n", sc->id, chnl);
+				schedule_work(&sc->gone_work);	// a vanished device also looks like this
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)(recvd>>2);
@@ -1089,12 +1114,13 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 			prepare_to_wait(&d->waitq, &wait, TASK_KILLABLE);
 			// Another check before we schedule.
 			if ((nomsg = pop_event(d, &msg_type, &msg)) &&
-					atomic_read(&sc->reset_gen) == gen)
+					!transfer_ended(sc, gen))
 				tymeout = schedule_timeout(tymeout);
 			finish_wait(&d->waitq, &wait);
-			if (atomic_read(&sc->reset_gen) != gen) {
-				// The reset stopped the FPGA (after the grace period): safe to release
-				printk(KERN_INFO "riffa: fpga:%d chnl:%d, send aborted by a reset\n", sc->id, chnl);
+			if (transfer_ended(sc, gen)) {
+				// The reset stopped the FPGA (after the grace period), or the
+				// device is gone: safe to release
+				printk(KERN_INFO "riffa: fpga:%d chnl:%d, send aborted by a reset or device removal\n", sc->id, chnl);
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)(sent>>2);
@@ -1115,6 +1141,7 @@ static inline long chnl_send(struct fpga_state * sc, int chnl,
 				// As Windows until the per-stream cancel: the buffer is released
 				// even if the FPGA is still reading it
 				printk(KERN_ERR "riffa: fpga:%d chnl:%d, send timed out\n", sc->id, chnl);
+				schedule_work(&sc->gone_work);	// a vanished device also looks like this
 				unmap_user_region(sc, d->map);
 				d->map = NULL;
 				return -100 - (long)(sent>>2);
@@ -1213,8 +1240,9 @@ static inline int list_fpgas(fpga_info_list * list)
 	int num_fpgas = 0;
 	struct fpga_state * sc;
 
+	mutex_lock(&fpgas_mutex);
 	for (i = 0; i < NUM_FPGAS; ++i) {
-		if (atomic_read(&used_fpgas[i])) {
+		if (atomic_read(&used_fpgas[i]) && READ_ONCE(fpgas[i]->present)) {
 			sc = fpgas[i];
 			list->id[num_fpgas] = sc->id;
 			list->num_chnls[num_fpgas] = sc->num_chnls;
@@ -1224,6 +1252,7 @@ static inline int list_fpgas(fpga_info_list * list)
 			num_fpgas++;
 		}
 	}
+	mutex_unlock(&fpgas_mutex);
 	// Zero out the rest
 	for (i = num_fpgas; i < NUM_FPGAS; ++i) {
 		list->id[i] = -1;
@@ -1237,15 +1266,109 @@ static inline int list_fpgas(fpga_info_list * list)
 	return 0;
 }
 
-/*
- * Returns the fpga_state of the FPGA with the given id, or NULL if the id is
- * out of range or no FPGA uses it. The id comes from user space.
- */
-static inline struct fpga_state * fpga_get(long id)
+static void fpga_release(struct kref * ref)
 {
-	if (id < 0 || id >= NUM_FPGAS || !atomic_read(&used_fpgas[id]))
+	kfree(container_of(ref, struct fpga_state, ref));
+}
+
+/*
+ * Looks up the FPGA with the given id (from user space) and enters its I/O
+ * gate: returns it with a reference and io_sem (read) held, to be given back
+ * with fpga_put. Returns NULL with *err set if the id is out of range or not in
+ * use (-EINVAL), or if the device was removed or is gone (-ENODEV).
+ */
+static struct fpga_state * fpga_get(long id, int * err)
+{
+	struct fpga_state * sc = NULL;
+
+	*err = -EINVAL;
+	if (id < 0 || id >= NUM_FPGAS)
 		return NULL;
-	return fpgas[id];
+	mutex_lock(&fpgas_mutex);
+	if (atomic_read(&used_fpgas[id])) {
+		sc = fpgas[id];
+		kref_get(&sc->ref);
+	}
+	mutex_unlock(&fpgas_mutex);
+	if (sc == NULL)
+		return NULL;
+	down_read(&sc->io_sem);
+	if (!READ_ONCE(sc->present)) {
+		up_read(&sc->io_sem);
+		kref_put(&sc->ref, fpga_release);
+		*err = -ENODEV;
+		return NULL;
+	}
+	return sc;
+}
+
+static void fpga_put(struct fpga_state * sc)
+{
+	up_read(&sc->io_sem);
+	kref_put(&sc->ref, fpga_release);
+}
+
+/*
+ * Ends every running transfer without touching the device (it is gone): they
+ * see the new generation, release their memory and return.
+ */
+static void end_transfers(struct fpga_state * sc)
+{
+	int i;
+
+	atomic_inc(&sc->reset_gen);
+	for (i = 0; i < sc->num_chnls; ++i) {
+		wake_up(&sc->send[i]->waitq);
+		wake_up(&sc->recv[i]->waitq);
+	}
+}
+
+/*
+ * The device is gone (link down, powered off, fatal PCIe error): from now on no
+ * register access, running transfers end and new I/O fails with -ENODEV. The
+ * device stays registered until the PCI core removes it (hotplug) or it is
+ * unbound / rescanned.
+ */
+static void mark_gone(struct fpga_state * sc)
+{
+	if (cmpxchg(&sc->present, 1, 0) != 1)
+		return;
+	smp_mb();
+	printk(KERN_ERR "riffa: fpga:%d, device is gone (not responding); I/O fails until it is removed or rescanned\n", sc->id);
+	end_transfers(sc);
+}
+
+/*
+ * All-ones from a register means the device is gone or a reset is reading INFO;
+ * config space tells them apart (a reset does not affect it).
+ */
+static void gone_check(struct work_struct * work)
+{
+	struct fpga_state * sc = container_of(work, struct fpga_state, gone_work);
+
+	if (READ_ONCE(sc->present) && !pci_device_is_present(sc->dev))
+		mark_gone(sc);
+}
+
+/*
+ * Periodic check, as the Windows driver: catches a device that vanished without
+ * any interrupt or transfer to notice (e.g. powered off behind a live
+ * Thunderbolt link). The read excludes resets (INFO reads make it all-ones).
+ */
+static void watchdog_fn(struct work_struct * work)
+{
+	struct fpga_state * sc = container_of(to_delayed_work(work), struct fpga_state, watchdog);
+	unsigned int name;
+
+	if (!READ_ONCE(sc->present))
+		return;
+	mutex_lock(&sc->reset_mutex);
+	name = read_reg(sc, RIFFA_NAME_REG_OFF);
+	mutex_unlock(&sc->reset_mutex);
+	if (name == 0xFFFFFFFF && !pci_device_is_present(sc->dev))
+		mark_gone(sc);
+	if (READ_ONCE(sc->present))
+		schedule_delayed_work(&sc->watchdog, msecs_to_jiffies(RIFFA_WATCHDOG_MS));
 }
 
 /**
@@ -1311,26 +1434,31 @@ static void reset_fpga(struct fpga_state * sc)
 static inline int reset(long id)
 {
 	struct fpga_state * sc;
+	int err;
 
-	if ((sc = fpga_get(id)) == NULL)
-		return -EINVAL;
+	if ((sc = fpga_get(id, &err)) == NULL)
+		return err;
 	reset_fpga(sc);
+	fpga_put(sc);
 	return 0;
 }
 
 static inline int fpga_lock(long id, struct file *filp)
 {
 	struct fpga_state * sc;
+	int err;
 	int status = 0;
 	struct file_state* fst;
 	
-	if ((sc = fpga_get(id)) == NULL)
-		return -EINVAL;
+	if ((sc = fpga_get(id, &err)) == NULL)
+		return err;
 
 	//File already associated with a lock
 	fst = (struct file_state*)filp->private_data;
-	if (atomic_read(&fst->fpga_id) >= 0)
+	if (atomic_read(&fst->fpga_id) >= 0) {
+		fpga_put(sc);
 		return -1;
+	}
 
 	mutex_lock(&(sc->lock));
 	if (sc->lockedFile == NULL)
@@ -1341,22 +1469,26 @@ static inline int fpga_lock(long id, struct file *filp)
 	else
 		status = -1;
 	mutex_unlock(&(sc->lock));
+	fpga_put(sc);
 	return status;
 }
 
 static inline int fpga_unlock(long id, struct file *filp)
 {
 	struct fpga_state * sc;
+	int err;
 	int status = 0;
 	struct file_state* fst;
 
-	if ((sc = fpga_get(id)) == NULL)
-		return -EINVAL;
+	if ((sc = fpga_get(id, &err)) == NULL)
+		return err;
 
 	//File not associated with a lock
 	fst = (struct file_state*)filp->private_data;
-	if (atomic_read(&fst->fpga_id) < 0)
+	if (atomic_read(&fst->fpga_id) < 0) {
+		fpga_put(sc);
 		return -1;
+	}
 
 	mutex_lock(&(sc->lock));
 	if (sc->lockedFile == filp)
@@ -1367,6 +1499,7 @@ static inline int fpga_unlock(long id, struct file *filp)
 	else
 		status = -1;
 	mutex_unlock(&(sc->lock));
+	fpga_put(sc);
 	return status;
 }
 
@@ -1380,6 +1513,8 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 	fpga_chnl_io io;
 	fpga_info_list list;
 	struct fpga_state * sc;
+	long ret;
+	int err;
 
 	switch (ioctlnum) {
 	case IOCTL_SEND:
@@ -1387,18 +1522,22 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 			printk(KERN_ERR "riffa: cannot read ioctl user parameter.\n");
 			return -EFAULT;
 		}
-		if ((sc = fpga_get(io.id)) == NULL)
-			return -EINVAL;
-		return chnl_send_wrapcheck(sc, io.chnl, io.data, io.len, io.offset,
+		if ((sc = fpga_get(io.id, &err)) == NULL)
+			return err;
+		ret = chnl_send_wrapcheck(sc, io.chnl, io.data, io.len, io.offset,
 				io.last, io.timeout);
+		fpga_put(sc);
+		return ret;
 	case IOCTL_RECV:
 		if (copy_from_user(&io, (void *)ioctlparam, sizeof(fpga_chnl_io))) {
 			printk(KERN_ERR "riffa: cannot read ioctl user parameter.\n");
 			return -EFAULT;
 		}
-		if ((sc = fpga_get(io.id)) == NULL)
-			return -EINVAL;
-		return chnl_recv_wrapcheck(sc, io.chnl, io.data, io.len, io.timeout);
+		if ((sc = fpga_get(io.id, &err)) == NULL)
+			return err;
+		ret = chnl_recv_wrapcheck(sc, io.chnl, io.data, io.len, io.timeout);
+		fpga_put(sc);
+		return ret;
 	case IOCTL_LIST:
 		list_fpgas(&list);
 		if (copy_to_user((void *)ioctlparam, &list, sizeof(fpga_info_list))) {
@@ -1426,15 +1565,16 @@ static int fpga_close(struct inode* inode, struct file* filp)
 	int id;
 	struct file_state* fst;
 	struct fpga_state * sc;
+	int err;
 	int must_reset = 0;
 
 	fst = (struct file_state*)filp->private_data;
 	id = atomic_read(&fst->fpga_id);
 	if (id >= 0)
 	{
-		if (atomic_read(&used_fpgas[id])) 
+		// Nothing to do if the device was removed meanwhile
+		if ((sc = fpga_get(id, &err)) != NULL)
 		{
-			sc = fpgas[id];
 			mutex_lock(&(sc->lock));
 			if (sc->lockedFile == filp)
 			{
@@ -1446,11 +1586,12 @@ static int fpga_close(struct inode* inode, struct file* filp)
 
 			if (must_reset)
 			{
-				reset(id);
+				reset_fpga(sc);
 				mutex_lock(&(sc->lock));
 				sc->lockedFile = NULL;
 				mutex_unlock(&(sc->lock));
 			}
+			fpga_put(sc);
 		}
 	}
 	kfree(fst);
@@ -1587,6 +1728,11 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	}
 	atomic_set(&sc->reset_gen, 0);
 	mutex_init(&sc->reset_mutex);
+	kref_init(&sc->ref);
+	init_rwsem(&sc->io_sem);
+	sc->present = 1;
+	INIT_WORK(&sc->gone_work, gone_check);
+	INIT_DELAYED_WORK(&sc->watchdog, watchdog_fn);
 	sc->lockedFile = NULL;
 	mutex_init(&(sc->lock));
 	snprintf(sc->name, sizeof(sc->name), "%s%d", pci_name(dev), 0);
@@ -1736,13 +1882,16 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 	// Save pointer to structure 
 	pci_set_drvdata(dev, sc);
 	sc->id = -1;
+	mutex_lock(&fpgas_mutex);
 	for (i = 0; i < NUM_FPGAS; i++) {
-		if (!atomic_xchg(&used_fpgas[i], 1)) {
+		if (!atomic_read(&used_fpgas[i])) {
 			sc->id = i;
 			fpgas[i] = sc;
+			atomic_set(&used_fpgas[i], 1);
 			break;
 		}
 	}
+	mutex_unlock(&fpgas_mutex);
 	if (sc->id == -1) {
 		printk(KERN_ERR "riffa: could not save FPGA information, %d is limit.\n", NUM_FPGAS);
 		pci_set_drvdata(dev, NULL);
@@ -1750,6 +1899,7 @@ static int __devinit fpga_probe(struct pci_dev *dev, const struct pci_device_id 
 		goto err_irq;
 	}
 	printk(KERN_INFO "riffa: saved FPGA with id: %d\n", sc->id);
+	schedule_delayed_work(&sc->watchdog, msecs_to_jiffies(RIFFA_WATCHDOG_MS));
 
 	return 0;
 
@@ -1785,24 +1935,76 @@ static void __devexit fpga_remove(struct pci_dev *dev)
 	struct fpga_state * sc;
 
 	if ((sc = (struct fpga_state *)pci_get_drvdata(dev)) != NULL) {
+		// No new ioctl can find the device from here on
+		mutex_lock(&fpgas_mutex);
+		atomic_set(&used_fpgas[sc->id], 0);
+		fpgas[sc->id] = NULL;
+		mutex_unlock(&fpgas_mutex);
+		// Running transfers end: if the FPGA can still be reached, a reset
+		// (with the grace period) stops its DMA first; if it is gone, nothing
+		// can reach memory any more
+		WRITE_ONCE(sc->present, 0);
+		smp_mb();
+		if (pci_device_is_present(dev))
+			reset_fpga(sc);
+		else
+			end_transfers(sc);
+		// Wait for every ioctl to leave the driver
+		down_write(&sc->io_sem);
+		up_write(&sc->io_sem);
 		// Restore the PCIe settings probe changed (ExtTag, IDO, RCB)
 		pcie_capability_write_word(dev, PCI_EXP_LNKCTL, sc->saved_lnkctl);
 		pcie_capability_write_word(dev, PCI_EXP_DEVCTL2, sc->saved_devctl2);
 		pcie_capability_write_word(dev, PCI_EXP_DEVCTL, sc->saved_devctl);
-		atomic_set(&used_fpgas[sc->id], 0);
-		// No interrupt handler from here on: it uses the state freed below
+		// No watchdog, interrupt handler, device check or DMA from here on:
+		// they use the state freed below
+		cancel_delayed_work_sync(&sc->watchdog);
 		free_irq(dev->irq, sc);
+		cancel_work_sync(&sc->gone_work);
+		pci_clear_master(dev);
 		// Free structs, memory regions, etc.
 		free_chnls(dev, sc);
 		pci_free_consistent(dev, SPILL_BUF_SIZE, sc->spill_buf_addr, 
 				(dma_addr_t)sc->spill_buf_hw_addr);
 		iounmap(sc->bar0);
-		kfree(sc);
+		kref_put(&sc->ref, fpga_release);	// freed now, or by the last fpga_put
 	}
 	pci_disable_msi(dev);
 	pci_release_regions(dev);
 	pci_disable_device(dev);
 	pci_set_drvdata(dev, NULL);
+}
+
+
+/*
+ * PCIe error (AER): a fatal or frozen link means the device is gone for this
+ * driver (no recovery: the PCI core or a rescan brings it back).
+ */
+static pci_ers_result_t fpga_error_detected(struct pci_dev *dev, pci_channel_state_t state)
+{
+	struct fpga_state * sc = (struct fpga_state *)pci_get_drvdata(dev);
+
+	if (state == pci_channel_io_normal)
+		return PCI_ERS_RESULT_CAN_RECOVER;
+	if (sc != NULL)
+		mark_gone(sc);
+	return PCI_ERS_RESULT_DISCONNECT;
+}
+
+static const struct pci_error_handlers fpga_err_handler = {
+	.error_detected = fpga_error_detected,
+};
+
+/*
+ * Reboot / kexec: stop the FPGA so it cannot DMA into the next kernel's memory.
+ */
+static void fpga_shutdown(struct pci_dev *dev)
+{
+	struct fpga_state * sc = (struct fpga_state *)pci_get_drvdata(dev);
+
+	if (sc != NULL && READ_ONCE(sc->present) && pci_device_is_present(dev))
+		reset_fpga(sc);
+	pci_clear_master(dev);
 }
 
 
@@ -1827,6 +2029,8 @@ static struct pci_driver fpga_driver = {
 	.id_table	= fpga_ids,
 	.probe		= fpga_probe,
 	.remove		= __devexit_p(fpga_remove),
+	.shutdown	= fpga_shutdown,
+	.err_handler	= &fpga_err_handler,
 };
 
 static const struct file_operations fpga_fops = {
