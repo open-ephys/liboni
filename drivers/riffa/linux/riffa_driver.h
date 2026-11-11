@@ -127,6 +127,7 @@ typedef struct fpga_info_list fpga_info_list;
 #define IOCTL_RESET _IOW(MAJOR_NUM, 4, int)
 #define IOCTL_LOCK _IOW(MAJOR_NUM, 5, int)
 #define IOCTL_UNLOCK _IOW(MAJOR_NUM, 6, int)
+#define IOCTL_RELOADRQ _IOW(MAJOR_NUM, 7, int)
 
 
 

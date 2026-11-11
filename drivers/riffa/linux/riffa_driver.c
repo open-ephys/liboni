@@ -89,6 +89,7 @@ MODULE_AUTHOR("Matt Jacobsen, Patrick Lai");
 #define RIFFA_RESET_GRACE_MS 100	// reset, wait, reset again when a transfer was active (as Windows)
 #define RIFFA_NAME_REG_OFF 0xF		// FPGA name register: read by the watchdog
 #define RIFFA_WATCHDOG_MS 1000		// watchdog period (as Windows)
+#define RIFFA_RELOAD_TRIES 20		// reload: bus rescans, 1 s apart, until the reprogrammed FPGA is back
 
 // User memory of one transfer (send buffer, or the region of one recv
 // transaction), pinned and mapped as a whole until the transfer is over.
@@ -155,6 +156,7 @@ struct fpga_state {
 	int present;			// 0 once the device is removed or gone: no register access, new I/O fails
 	struct work_struct gone_work;	// checks whether the device is still there (see gone_check)
 	struct delayed_work watchdog;	// periodic NAME read, as the Windows driver
+	int reload_requested;		// the lock owner asked for a reload at its close (under lock)
 };
 
 struct file_state {
@@ -167,6 +169,7 @@ static dev_t devt;
 static atomic_t used_fpgas[NUM_FPGAS];
 static struct fpga_state * fpgas[NUM_FPGAS];
 static DEFINE_MUTEX(fpgas_mutex);	// protects used_fpgas/fpgas against remove
+static struct workqueue_struct * riffa_wq;	// device reloads (drained before the module unloads)
 
 ///////////////////////////////////////////////////////
 // MEMORY ALLOCATION & HELPER FUNCTIONS
@@ -1482,6 +1485,101 @@ static inline int reset(long id, struct file * filp)
 	return 0;
 }
 
+/*
+ * Device reload, for firmware updaters (as the Windows driver's reload
+ * request): reprogramming the FPGA resets its PCIe endpoint, which the kernel
+ * does not notice on slots without hotplug. At the lock owner's close, the
+ * device is removed and its bus rescanned, which probes the new firmware;
+ * the rescan is retried while the FPGA boots.
+ */
+struct riffa_reload {
+	struct work_struct work;
+	struct pci_dev * dev;		// reference held until the device is removed
+	int domain;
+	unsigned int busnr;
+	unsigned int devfn;
+};
+
+static void reload_fn(struct work_struct * work)
+{
+	struct riffa_reload * r = container_of(work, struct riffa_reload, work);
+	struct pci_bus * bus;
+	struct pci_dev * found;
+	int i;
+
+	printk(KERN_INFO "riffa: reloading device %04x:%02x:%02x.%d\n", r->domain, r->busnr,
+		PCI_SLOT(r->devfn), PCI_FUNC(r->devfn));
+	pci_lock_rescan_remove();
+	found = pci_get_domain_bus_and_slot(r->domain, r->busnr, r->devfn);
+	if (found == r->dev)		// not already removed (hotplug)
+		pci_stop_and_remove_bus_device(r->dev);
+	pci_dev_put(found);
+	pci_unlock_rescan_remove();
+	pci_dev_put(r->dev);
+
+	for (i = 0; i < RIFFA_RELOAD_TRIES; ++i) {
+		if (i > 0)
+			msleep(1000);
+		pci_lock_rescan_remove();
+		bus = pci_find_bus(r->domain, r->busnr);
+		if (bus != NULL)
+			pci_rescan_bus(bus);
+		found = pci_get_domain_bus_and_slot(r->domain, r->busnr, r->devfn);
+		pci_unlock_rescan_remove();
+		if (found != NULL) {
+			pci_dev_put(found);
+			printk(KERN_INFO "riffa: device %04x:%02x:%02x.%d found again after reload\n", r->domain,
+				r->busnr, PCI_SLOT(r->devfn), PCI_FUNC(r->devfn));
+			break;
+		}
+	}
+	if (i == RIFFA_RELOAD_TRIES)
+		printk(KERN_ERR "riffa: device %04x:%02x:%02x.%d not found after reload; rescan the bus when it is ready (echo 1 > /sys/bus/pci/rescan)\n",
+			r->domain, r->busnr, PCI_SLOT(r->devfn), PCI_FUNC(r->devfn));
+	kfree(r);
+}
+
+static void schedule_reload(struct fpga_state * sc)
+{
+	struct riffa_reload * r = kzalloc(sizeof(*r), GFP_KERNEL);
+
+	if (r == NULL) {
+		printk(KERN_ERR "riffa: fpga:%d, no memory for the requested reload\n", sc->id);
+		return;
+	}
+	INIT_WORK(&r->work, reload_fn);
+	r->dev = pci_dev_get(sc->dev);
+	r->domain = pci_domain_nr(sc->dev->bus);
+	r->busnr = sc->dev->bus->number;
+	r->devfn = sc->dev->devfn;
+	queue_work(riffa_wq, &r->work);
+}
+
+/*
+ * Reload request: only the lock owner, once (as Windows: invalid parameter for
+ * a non-owner, busy if already requested).
+ */
+static inline int reload_request(long id, struct file * filp)
+{
+	struct fpga_state * sc;
+	int err;
+
+	if ((sc = fpga_get(id, &err)) == NULL)
+		return err;
+	mutex_lock(&sc->lock);
+	if (sc->lockedFile != filp)
+		err = -EINVAL;
+	else if (sc->reload_requested)
+		err = -EBUSY;
+	else {
+		sc->reload_requested = 1;
+		err = 0;
+	}
+	mutex_unlock(&sc->lock);
+	fpga_put(sc);
+	return err;
+}
+
 static inline int fpga_lock(long id, struct file *filp)
 {
 	struct fpga_state * sc;
@@ -1598,6 +1696,8 @@ static long fpga_ioctl(struct file *filp, unsigned int ioctlnum,
 		return fpga_lock((long)ioctlparam, filp);
 	case IOCTL_UNLOCK:
 		return fpga_unlock((long)ioctlparam, filp);
+	case IOCTL_RELOADRQ:
+		return reload_request((long)ioctlparam, filp);
 	default:
 		return -ENOTTY;
 		break;
@@ -1612,6 +1712,7 @@ static int fpga_close(struct inode* inode, struct file* filp)
 	struct fpga_state * sc;
 	int err;
 	int must_reset = 0;
+	int reload = 0;
 
 	fst = (struct file_state*)filp->private_data;
 	id = atomic_read(&fst->fpga_id);
@@ -1634,7 +1735,11 @@ static int fpga_close(struct inode* inode, struct file* filp)
 				reset_fpga(sc);
 				mutex_lock(&(sc->lock));
 				sc->lockedFile = NULL;
+				reload = sc->reload_requested;
+				sc->reload_requested = 0;
 				mutex_unlock(&(sc->lock));
+				if (reload)
+					schedule_reload(sc);
 			}
 			fpga_put(sc);
 		}
@@ -2125,14 +2230,22 @@ static int __init fpga_init(void)
 		goto err_class;
 	}
 
+	riffa_wq = alloc_ordered_workqueue("riffa", 0);
+	if (riffa_wq == NULL) {
+		error = -ENOMEM;
+		goto err_device;
+	}
+
 	error = pci_register_driver(&fpga_driver);
 	if (error != 0) {
 		printk(KERN_ERR "riffa: pci_module_register returned %d\n", error);
-		goto err_device;
+		goto err_wq;
 	}
 
 	return 0;
 
+err_wq:
+	destroy_workqueue(riffa_wq);
 err_device:
 	device_destroy(mymodule_class, devt);
 err_class:
@@ -2147,6 +2260,7 @@ err_chrdev:
  */
 static void __exit fpga_exit(void)
 {
+	destroy_workqueue(riffa_wq);	// lets a pending reload finish first
 	pci_unregister_driver(&fpga_driver);
 	device_destroy(mymodule_class, devt); 
 	class_destroy(mymodule_class);
