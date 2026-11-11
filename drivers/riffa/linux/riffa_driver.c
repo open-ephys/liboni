@@ -131,7 +131,8 @@ struct fpga_state {
 	unsigned long long bar0_flags;  
 	atomic_t reset_gen;		// incremented by every reset; transfers of an older generation abort
 	struct mutex reset_mutex;	// serializes resets
-	int resetting;			// a reset is running: no channel register writes
+	int resetting;			// a reset is running or the system sleeps: no channel register writes
+	int suspended;			// system sleep (suspend / hibernate) until resume (under reset_mutex)
 	void * spill_buf_addr;
 	dma_addr_t spill_buf_hw_addr;
 	int num_sg;
@@ -1366,7 +1367,7 @@ static void gone_check(struct work_struct * work)
 {
 	struct fpga_state * sc = container_of(work, struct fpga_state, gone_work);
 
-	if (READ_ONCE(sc->present) && !pci_device_is_present(sc->dev))
+	if (READ_ONCE(sc->present) && !READ_ONCE(sc->suspended) && !pci_device_is_present(sc->dev))
 		mark_gone(sc);
 }
 
@@ -1383,6 +1384,11 @@ static void watchdog_fn(struct work_struct * work)
 	if (!READ_ONCE(sc->present))
 		return;
 	mutex_lock(&sc->reset_mutex);
+	if (sc->suspended) {
+		// System sleep: resume restarts the watchdog
+		mutex_unlock(&sc->reset_mutex);
+		return;
+	}
 	name = read_reg(sc, RIFFA_NAME_REG_OFF);
 	mutex_unlock(&sc->reset_mutex);
 	if (name == 0xFFFFFFFF && !pci_device_is_present(sc->dev))
@@ -1439,7 +1445,7 @@ static void reset_fpga(struct fpga_state * sc)
 		spin_unlock_irqrestore(&sc->recv[i]->lock, flags);
 	}
 	atomic_inc(&sc->reset_gen);
-	WRITE_ONCE(sc->resetting, 0);
+	WRITE_ONCE(sc->resetting, sc->suspended);	// stays blocked during system sleep
 	enable_irq(sc->irq);
 
 	// Wake the transfers: they see the new generation and return (each clears
@@ -2149,6 +2155,59 @@ static void fpga_shutdown(struct pci_dev *dev)
 	pci_clear_master(dev);
 }
 
+/*
+ * System sleep (suspend to RAM or idle, hibernate), as the Windows driver's
+ * D0Exit/D0Entry: before power-down the watchdog stops and the FPGA is reset
+ * (stops any DMA; transfers still running end as aborted), and channel
+ * register writes stay blocked until resume. User tasks are frozen by then, so
+ * no new transfer starts. The PCI core saves and restores the config space.
+ */
+static int __maybe_unused fpga_suspend(struct device *d)
+{
+	struct fpga_state * sc = (struct fpga_state *)pci_get_drvdata(to_pci_dev(d));
+
+	if (sc == NULL)
+		return 0;
+	mutex_lock(&sc->reset_mutex);
+	WRITE_ONCE(sc->suspended, 1);
+	WRITE_ONCE(sc->resetting, 1);
+	mutex_unlock(&sc->reset_mutex);
+	cancel_delayed_work_sync(&sc->watchdog);
+	cancel_work_sync(&sc->gone_work);
+	if (READ_ONCE(sc->present) && pci_device_is_present(to_pci_dev(d)))
+		reset_fpga(sc);
+	return 0;
+}
+
+/*
+ * After power returns the FPGA may have lost its configuration and be
+ * reloading it, or be gone: if it does not answer, it is marked gone (a
+ * reload request or a bus rescan brings it back). Otherwise it is reset (INFO
+ * read, as Windows' D0Entry), register writes are allowed again and the
+ * watchdog restarts.
+ */
+static int __maybe_unused fpga_resume(struct device *d)
+{
+	struct fpga_state * sc = (struct fpga_state *)pci_get_drvdata(to_pci_dev(d));
+
+	if (sc == NULL)
+		return 0;
+	mutex_lock(&sc->reset_mutex);
+	WRITE_ONCE(sc->suspended, 0);
+	mutex_unlock(&sc->reset_mutex);
+	if (!READ_ONCE(sc->present))
+		return 0;
+	if (!pci_device_is_present(to_pci_dev(d))) {
+		mark_gone(sc);
+		return 0;
+	}
+	reset_fpga(sc);		// also clears resetting (suspended is 0)
+	schedule_delayed_work(&sc->watchdog, msecs_to_jiffies(RIFFA_WATCHDOG_MS));
+	return 0;
+}
+
+static SIMPLE_DEV_PM_OPS(fpga_pm_ops, fpga_suspend, fpga_resume);
+
 
 ///////////////////////////////////////////////////////
 // MODULE INIT/EXIT FUNCTIONS
@@ -2173,6 +2232,7 @@ static struct pci_driver fpga_driver = {
 	.remove		= fpga_remove,
 	.shutdown	= fpga_shutdown,
 	.err_handler	= &fpga_err_handler,
+	.driver.pm	= &fpga_pm_ops,
 };
 
 static const struct file_operations fpga_fops = {
