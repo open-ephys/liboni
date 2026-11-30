@@ -1225,7 +1225,12 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 			if (intrData[RIFFA_MAX_NUM_CHNLS + chnl].SgRead == TRUE) {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
 					"riffa: fpga:%s chnl:%u, recv sg buf read\n", devExt->Name, chnl));
-				RiffaProgramScatterGather(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
+				// Not if the done came with it while lists remain to give: the
+				// transaction ended early (below), and no list may be written
+				// after its done
+				if (!(intrData[RIFFA_MAX_NUM_CHNLS + chnl].Done == TRUE &&
+					devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].Provided < devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].Length))
+					RiffaProgramScatterGather(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
 			}
 
 			// Finished with upstream transfer.
@@ -1247,6 +1252,13 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 					// waits for this read) and drop it.
 					InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 0);
 					RiffaReadTnfrLen(devExt, RIFFA_MAX_NUM_CHNLS + chnl, NULL);
+				}
+				else
+				{
+					// Done with scatter gather lists still to give: the transaction
+					// ended with fewer words than the lists given so far cover
+					InterlockedExchange(&devExt->Chnl[RIFFA_MAX_NUM_CHNLS + chnl].ExpectDone, 0);
+					RiffaEarlyDone(devExt, RIFFA_MAX_NUM_CHNLS + chnl);
 				}
 			}
 
@@ -1289,7 +1301,11 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 			if (intrData[chnl].SgRead == TRUE) {
 				KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
 					"riffa: fpga:%s chnl:%u, send sg buf read\n", devExt->Name, chnl));
-				RiffaProgramScatterGather(devExt, chnl);
+				// Not if the done came with it while lists remain to give (see the
+				// recv side)
+				if (!(intrData[chnl].Done == TRUE &&
+					devExt->Chnl[chnl].Provided < devExt->Chnl[chnl].Length))
+					RiffaProgramScatterGather(devExt, chnl);
 			}
 
 			// Finished with downstream transfer.
@@ -1311,11 +1327,50 @@ VOID RiffaEvtInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT Device) {
 					InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 0);
 					RiffaReadTnfrLen(devExt, chnl, NULL);
 				}
+				else
+				{
+					// Done with scatter gather lists still to give: the transaction
+					// ended with fewer words than the lists given so far cover
+					InterlockedExchange(&devExt->Chnl[chnl].ExpectDone, 0);
+					RiffaEarlyDone(devExt, chnl);
+				}
 			}
 
 			RiffaChnlUnlock(devExt, chnl);
 		}
 	}
+}
+
+/**
+ * Done of a transaction for which the driver still has scatter gather lists to
+ * give (or whose last list the FPGA has not reported as read): the FPGA ended it
+ * with fewer words than those lists cover. A receive ends like this whenever
+ * the FPGA application sends less than it announced. The FPGA does not use the
+ * buffer after its final done, and it does not ask for the remaining lists
+ * (waiting for that would leave the request pending until its timeout): the
+ * transaction is over, with the words the FPGA reports. A partial done (split
+ * transfer) never comes here: the FPGA only raises it once it has used every
+ * list, and the driver is then expecting it.
+ * Called with the channel lock held, from the DPC.
+ *
+ * devExt - Pointer to the Device Extension
+ *
+ * chnl - Channel number (recv channels offset by RIFFA_MAX_NUM_CHNLS)
+ */
+VOID RiffaEarlyDone(PDEVICE_EXTENSION devExt, UINT32 chnl)
+{
+	UINT32 tnfr;
+	NTSTATUS status;
+
+	InterlockedExchange(&devExt->Chnl[chnl].ReqdDone, 0);
+	tnfr = RiffaReadTnfrLen(devExt, chnl, &status);
+	KdPrintEx((DPFLTR_IHVDRIVER_ID, DPFLTR_TRACE_LEVEL,
+		"riffa: fpga:%s chnl:%u, %s txn done early\n", devExt->Name,
+		(chnl < RIFFA_MAX_NUM_CHNLS ? chnl : chnl - RIFFA_MAX_NUM_CHNLS),
+		(chnl < RIFFA_MAX_NUM_CHNLS ? "send" : "recv")));
+	// Ends the DMA transaction (no more lists are given) and completes the
+	// request, or goes on to the next transaction of a receive chain
+	RiffaTransactionComplete(devExt, chnl, tnfr, status);
 }
 
 VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl)

@@ -230,6 +230,7 @@ EVT_WDF_INTERRUPT_DPC RiffaEvtInterruptDpc;
 BOOLEAN RiffaProcessInterrupt(IN PDEVICE_EXTENSION DevExt, IN UINT32 Offset, IN UINT32 Vect);
 
 VOID RiffaRecvDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
+VOID RiffaEarlyDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
 VOID RiffaSendDone(PDEVICE_EXTENSION devExt, UINT32 chnl);
 UINT32 RiffaReadTnfrLen(IN PDEVICE_EXTENSION DevExt, IN UINT32 Chnl, OUT NTSTATUS * Status);
 
