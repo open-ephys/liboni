@@ -16,7 +16,7 @@ LDFLAGS   :=  -L.
 endif
 
 .PHONY: all
-all: cobs-test
+all: cobs-test pool-test
 
 .PHONY: debug
 debug: CFLAGS += -DDEBUG -g3 ## Build with debug symbols
@@ -30,9 +30,13 @@ cobs-test: cobs_test.c testfunc.c ## Make COBS test program
 	@echo Making $@
 	$(CC) $(CFLAGS) $^ -lm $(LDFLAGS) -o $@
 
+pool-test: pool_test.c ../onidriverloader.c ## Make read buffer pool test program, which needs libonidriver_test
+	@echo Making $@
+	$(CC) $(CFLAGS) $^ -pthread $(LDFLAGS) -o $@
+
 .PHONY: clean
 clean: ## Clean build artifacts
-	rm ./cobs-test
+	rm -f ./cobs-test ./pool-test
 
 .PHONY: help
 help:
