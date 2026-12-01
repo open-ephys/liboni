@@ -69,6 +69,10 @@
 // ended: normally microseconds.
 #define RIFFA_CANCEL_WAIT_MS (100)
 
+// Largest send offset (in words): the FPGA gets it in 31 bits
+// (RX_OFFLAST = offset << 1 | last)
+#define RIFFA_MAX_OFFSET (0x7FFFFFFF)
+
 // The structure used to hold data transfer information
 typedef struct RIFFA_FPGA_CHNL_IO {
 	UINT32					Id;

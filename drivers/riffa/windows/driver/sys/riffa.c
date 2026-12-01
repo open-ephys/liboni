@@ -1133,15 +1133,18 @@ BOOLEAN RiffaProcessInterrupt(IN PDEVICE_EXTENSION DevExt, IN UINT32 Offset,
 			// Read the offset/last and length
 			offlast = READ_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(chnl, RIFFA_TX_OFFLAST_REG));
 			len = READ_REGISTER_ULONG(DevExt->Bar0 + CHNL_REG(chnl, RIFFA_TX_LEN_REG));
-			if (offlast == 0xFFFFFFFF || len == 0xFFFFFFFF) {
-				return FALSE; // Disconnection during interrupt (the watchdog handles it)
+			// Both all-ones: the device is gone (the watchdog handles it); only this
+			// announcement is dropped, the other events of the vector still count.
+			// One of them alone is a valid announcement: offset 0x7FFFFFFF with
+			// LAST gives an all-ones TX_OFFLAST.
+			if (offlast != 0xFFFFFFFF || len != 0xFFFFFFFF) {
+				DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast = offlast;
+				DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].Length = len;
+				DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].NewTxn = TRUE;
+				// The read of TX_LEN made this transaction the one a recv cancel ends:
+				// count it, so that RiffaStartCancel never cancels it by mistake
+				DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].Seq = ++DevExt->AnnounceSeq[chnl];
 			}
-			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].OffLast = offlast;
-			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].Length = len;
-			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].NewTxn = TRUE;
-			// The read of TX_LEN made this transaction the one a recv cancel ends:
-			// count it, so that RiffaStartCancel never cancels it by mistake
-			DevExt->IntrData[RIFFA_MAX_NUM_CHNLS + chnl].Seq = ++DevExt->AnnounceSeq[chnl];
 		}
 
 		// TX (PC receive) scatter gather buffer is read.
@@ -1691,6 +1694,13 @@ VOID RiffaIoctlSend(IN PDEVICE_EXTENSION DevExt, IN WDFREQUEST Request,
 			"riffa: fpga:%s, ioctl send invalid channel: %u, device only has %u channel(s)\n",
 			DevExt->Name, io->Chnl, DevExt->NumChnls);
 		WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_DOES_NOT_EXIST, 0);
+		return;
+	}
+	// The FPGA gets the offset in 31 bits (RX_OFFLAST = offset << 1 | last)
+	if (io->Offset > RIFFA_MAX_OFFSET) {
+		DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+			"riffa: fpga:%s, ioctl send invalid offset: %u\n", DevExt->Name, io->Offset);
+		WdfRequestCompleteWithInformation(Request, STATUS_INVALID_PARAMETER, 0);
 		return;
 	}
 
