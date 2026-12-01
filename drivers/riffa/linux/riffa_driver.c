@@ -357,7 +357,8 @@ static inline void record_done(struct fpga_state * sc, int chnl, int is_recv,
  * produces them within one interrupt (SG read, done, new transaction; a recv
  * transaction as EVENT_TXN_OFFLAST then EVENT_TXN_LEN, then its done if it
  * already arrived). Returns 0 and sets type and val, or 1 if no event is
- * pending.
+ * pending. An SG read pending with the done of its transfer is dropped: the
+ * transfer is over, no list may be written after its done (as Windows).
  */
 static inline int pop_event(struct chnl_dir * d, unsigned int * type, unsigned int * val)
 {
@@ -365,6 +366,8 @@ static inline int pop_event(struct chnl_dir * d, unsigned int * type, unsigned i
 	int ret = 0;
 
 	spin_lock_irqsave(&d->lock, flags);
+	if ((d->ev & (EV_SG_BUF_READ | EV_TXN_DONE)) == (EV_SG_BUF_READ | EV_TXN_DONE))
+		d->ev &= ~EV_SG_BUF_READ;
 	if (d->ev & EV_SG_BUF_READ) {
 		d->ev &= ~EV_SG_BUF_READ;
 		*type = EVENT_SG_BUF_READ;
