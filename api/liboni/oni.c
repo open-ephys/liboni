@@ -8,6 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "oni.h"
 #include "onidriverloader.h"
 
@@ -25,10 +30,39 @@
 #define ONI_RFRAMEHEADERSZ sizeof(oni_fifo_time_t) + 2 * sizeof(oni_fifo_dat_t) // [time, dev_idx, data_sz]
 #define ONI_WFRAMEHEADERSZ 2 * sizeof(oni_fifo_dat_t) // [dev_idx, data_sz]
 
+// Maximum number of spare read buffers a context keeps for reuse.
+#define ONI_MAXSPARERBUFFERS 16
+
 // Reference counter
 struct ref {
     void (*free)(const struct ref *);
     int count;
+};
+
+// Pool of read buffers of one capacity, so that reading does not allocate or
+// free memory once enough buffers exist.
+struct oni_rbuf_pool {
+
+    // Data bytes in each buffer
+    size_t capacity;
+
+    // Spare buffers, each slot empty (NULL) or holding one
+    struct oni_buf_impl *volatile spares[ONI_MAXSPARERBUFFERS];
+
+    // NB: Only a hint to free released buffers rather than keep them, so it is
+    // not read atomically. A buffer kept after the pool is closed is freed when
+    // the pool is destroyed.
+    volatile int closed;
+
+#ifdef _WIN32
+    // NB: A private heap, so that buffers are not allocated from the process
+    // heap, which other threads can fragment and hold locked
+    HANDLE heap;
+#endif
+
+    // One reference for the context, until it closes the pool, and one for
+    // each buffer taken from it and not yet released
+    struct ref count;
 };
 
 // Reference counting buffer
@@ -41,7 +75,15 @@ struct oni_buf_impl {
 
     // Reference count
     struct ref count;
+
+    // Pool of a read buffer, or NULL for a write buffer
+    struct oni_rbuf_pool *pool;
 };
+
+// Offset of a read buffer's data from the start of its allocation. 
+// NB: Rounded up to keep the data as aligned as a separate allocation 
+// would be.
+#define ONI_RBUFHEADERSZ ((sizeof(struct oni_buf_impl) + 15) & ~(size_t)15)
 
 // Frame with attached, automatically managed storage
 typedef union {
@@ -77,6 +119,9 @@ struct oni_ctx_impl {
     // Current, attached buffers
     struct oni_buf_impl *shared_rbuf;
     struct oni_buf_impl *shared_wbuf;
+
+    // Pool that read buffers are taken from
+    struct oni_rbuf_pool *rbuf_pool;
 
     // Acquisition state
     enum {
@@ -115,6 +160,11 @@ static int _oni_alloc_write_buffer(oni_ctx ctx, void **data, size_t size);
 static int _oni_ensure_read_buffer(oni_ctx ctx);
 static void _oni_dump_buffers(oni_ctx ctx);
 static void _oni_destroy_buffer(const struct ref *ref);
+static struct oni_rbuf_pool *_oni_create_rbuf_pool(size_t capacity);
+static void _oni_close_rbuf_pool(struct oni_rbuf_pool *pool);
+static void _oni_destroy_rbuf_pool(const struct ref *ref);
+static struct oni_buf_impl *_oni_take_rbuf(struct oni_rbuf_pool *pool);
+static void _oni_release_rbuf(const struct ref *ref);
 static inline void _ref_inc(struct ref *ref);
 static inline void _ref_dec(struct ref *ref);
 
@@ -182,6 +232,10 @@ int oni_destroy_ctx(oni_ctx ctx)
 
     if (ctx->shared_wbuf != NULL)
         _ref_dec(&(ctx->shared_wbuf->count));
+
+    // NB: Frames that are still held keep the pool alive until they are released
+    if (ctx->rbuf_pool != NULL)
+        _oni_close_rbuf_pool(ctx->rbuf_pool);
 
     if (ctx->dev_table != NULL)
         free(ctx->dev_table);
@@ -1252,34 +1306,42 @@ static int _oni_ensure_read_buffer(oni_ctx ctx)
         assert(ctx->max_read_frame_size <= ctx->block_read_size &&
             "Block read size is too small given the possible read frame size.");
 
-        // New buffer allocated, old_buffer saved
-        struct oni_buf_impl *old_buffer = ctx->shared_rbuf;
-        ctx->shared_rbuf = malloc(sizeof(struct oni_buf_impl));
-        if (!ctx->shared_rbuf) {
-            ctx->shared_rbuf = old_buffer;
-            return ONI_EBADALLOC;
+        // NB: Every buffer holds a block plus the bytes carried over from the
+        // previous buffer, which are fewer than max_read_frame_size, so that
+        // any spare buffer fits any refill. The capacity changes only while
+        // acquisition is stopped, through ONI_OPT_BLOCKREADSIZE or a reset, and
+        // buffers of the old capacity are then freed as they are released.
+        size_t capacity = (size_t)ctx->block_read_size + ctx->max_read_frame_size;
+        if (ctx->rbuf_pool == NULL || ctx->rbuf_pool->capacity != capacity) {
+            if (ctx->rbuf_pool != NULL)
+                _oni_close_rbuf_pool(ctx->rbuf_pool);
+
+            ctx->rbuf_pool = _oni_create_rbuf_pool(capacity);
+            if (!ctx->rbuf_pool)
+                return ONI_EBADALLOC;
         }
 
-        // Allocate data block in buffer
-        ctx->shared_rbuf->buffer = malloc(remaining + ctx->block_read_size);
-        if (!ctx->shared_rbuf->buffer) {
-            free(ctx->shared_rbuf);
-            ctx->shared_rbuf = old_buffer;
+        // New buffer taken, old_buffer saved
+        struct oni_buf_impl *old_buffer = ctx->shared_rbuf;
+        struct oni_buf_impl *new_buffer = _oni_take_rbuf(ctx->rbuf_pool);
+        if (!new_buffer)
             return ONI_EBADALLOC;
-        }
+
+        assert(remaining + ctx->block_read_size <= new_buffer->pool->capacity);
 
         // Transfer remaining data to new buffer
         if (old_buffer != NULL) {
 
             // Copy remaining contents into new buffer
-            memcpy(ctx->shared_rbuf->buffer, old_buffer->read_pos, remaining);
+            memcpy(new_buffer->buffer, old_buffer->read_pos, remaining);
 
             // Context releases control of old buffer
             _ref_dec(&(old_buffer->count));
         }
 
         // (Re)set buffer state
-        ctx->shared_rbuf->count = (struct ref) {_oni_destroy_buffer, 1};
+        ctx->shared_rbuf = new_buffer;
+        ctx->shared_rbuf->count = (struct ref) {_oni_release_rbuf, 1};
         ctx->shared_rbuf->read_pos = ctx->shared_rbuf->buffer;
         ctx->shared_rbuf->end_pos = ctx->shared_rbuf->buffer + remaining;
 
@@ -1327,6 +1389,7 @@ static int _oni_alloc_write_buffer(oni_ctx ctx, void **data, size_t size)
             ctx->shared_wbuf = old_buffer;
             return ONI_EBADALLOC;
         }
+        ctx->shared_wbuf->pool = NULL;
 
         // Context releases control of old buffer
         if (old_buffer != NULL)
@@ -1368,6 +1431,144 @@ static void _oni_destroy_buffer(const struct ref *ref)
     struct oni_buf_impl *buf = container_of(ref, struct oni_buf_impl, count);
     free(buf->buffer);
     free(buf);
+}
+
+// Atomically empties a spare slot and returns the buffer it held, if any
+static inline struct oni_buf_impl *_oni_empty_slot(struct oni_buf_impl *volatile *slot)
+{
+#ifdef _WIN32
+    return InterlockedExchangePointer((PVOID volatile *)slot, NULL);
+#else
+    return __atomic_exchange_n(slot, NULL, __ATOMIC_ACQ_REL);
+#endif
+}
+
+// Atomically puts a buffer in a spare slot if the slot is empty, and returns
+// whether it did
+static inline int _oni_fill_slot(struct oni_buf_impl *volatile *slot, struct oni_buf_impl *buf)
+{
+#ifdef _WIN32
+    return InterlockedCompareExchangePointer((PVOID volatile *)slot, buf, NULL) == NULL;
+#else
+    struct oni_buf_impl *empty = NULL;
+    return __atomic_compare_exchange_n(slot, &empty, buf, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void *_oni_rbuf_alloc(struct oni_rbuf_pool *pool)
+{
+#ifdef _WIN32
+    return HeapAlloc(pool->heap, 0, ONI_RBUFHEADERSZ + pool->capacity);
+#else
+    return malloc(ONI_RBUFHEADERSZ + pool->capacity);
+#endif
+}
+
+static inline void _oni_rbuf_free(struct oni_rbuf_pool *pool, struct oni_buf_impl *buf)
+{
+#ifdef _WIN32
+    HeapFree(pool->heap, 0, buf);
+#else
+    (void)pool;
+    free(buf);
+#endif
+}
+
+static struct oni_rbuf_pool *_oni_create_rbuf_pool(size_t capacity)
+{
+    struct oni_rbuf_pool *pool = calloc(1, sizeof(struct oni_rbuf_pool));
+    if (!pool)
+        return NULL;
+
+#ifdef _WIN32
+    pool->heap = HeapCreate(0, 0, 0);
+    if (!pool->heap) {
+        free(pool);
+        return NULL;
+    }
+#endif
+
+    pool->capacity = capacity;
+    pool->count = (struct ref) {_oni_destroy_rbuf_pool, 1};
+
+    return pool;
+}
+
+static void _oni_free_spare_rbufs(struct oni_rbuf_pool *pool)
+{
+    for (int i = 0; i < ONI_MAXSPARERBUFFERS; i++) {
+        struct oni_buf_impl *buf = _oni_empty_slot(&pool->spares[i]);
+        if (buf != NULL)
+            _oni_rbuf_free(pool, buf);
+    }
+}
+
+// NB: Called by the context when it stops taking buffers from the pool. Spare
+// buffers are freed now, and buffers that are still held are freed when they
+// are released.
+static void _oni_close_rbuf_pool(struct oni_rbuf_pool *pool)
+{
+    pool->closed = 1;
+    _oni_free_spare_rbufs(pool);
+    _ref_dec(&pool->count);
+}
+
+static void _oni_destroy_rbuf_pool(const struct ref *ref)
+{
+    struct oni_rbuf_pool *pool = container_of(ref, struct oni_rbuf_pool, count);
+    assert(pool->closed && "Read buffer pool destroyed before its context closed it.");
+
+    // NB: A buffer released while the pool was being closed can have been kept.
+    // Every buffer has been released by now, so nothing else uses the slots.
+    _oni_free_spare_rbufs(pool);
+
+#ifdef _WIN32
+    HeapDestroy(pool->heap);
+#endif
+    free(pool);
+}
+
+// Takes a spare buffer from the pool, or allocates one if there is none
+static struct oni_buf_impl *_oni_take_rbuf(struct oni_rbuf_pool *pool)
+{
+    struct oni_buf_impl *buf = NULL;
+    for (int i = 0; i < ONI_MAXSPARERBUFFERS && buf == NULL; i++) {
+        if (pool->spares[i] != NULL)
+            buf = _oni_empty_slot(&pool->spares[i]);
+    }
+
+    if (buf == NULL) {
+        buf = _oni_rbuf_alloc(pool);
+        if (!buf)
+            return NULL;
+
+        buf->buffer = (uint8_t *)buf + ONI_RBUFHEADERSZ;
+        buf->pool = pool;
+    }
+
+    _ref_inc(&pool->count);
+
+    return buf;
+}
+
+// NB: Called when the last reference to a read buffer is released, on any
+// thread. The buffer is kept in an empty spare slot unless the pool is closed
+// or has none.
+static void _oni_release_rbuf(const struct ref *ref)
+{
+    struct oni_buf_impl *buf = container_of(ref, struct oni_buf_impl, count);
+    struct oni_rbuf_pool *pool = buf->pool;
+
+    int kept = 0;
+    for (int i = 0; i < ONI_MAXSPARERBUFFERS && !pool->closed && !kept; i++) {
+        if (pool->spares[i] == NULL)
+            kept = _oni_fill_slot(&pool->spares[i], buf);
+    }
+
+    if (!kept)
+        _oni_rbuf_free(pool, buf);
+
+    _ref_dec(&pool->count);
 }
 
 static inline void _ref_inc(struct ref *ref)
