@@ -1326,6 +1326,11 @@ static inline long chnl_send_wrapcheck(struct fpga_state * sc, int chnl,
 		pr_info("fpga:%d chnl:%d, send last must be 0 or 1\n", sc->id, chnl);
 		return -EINVAL;
 	}
+	// The FPGA gets the offset in 31 bits (RX_OFFLAST = offset << 1 | last)
+	if (offset > 0x7FFFFFFF) {
+		pr_info("fpga:%d chnl:%d, send offset invalid: %u\n", sc->id, chnl, offset);
+		return -EINVAL;
+	}
 	// Nothing to send: done without touching the FPGA (as Windows; before the
 	// pointer checks, which assume at least one word)
 	if (len == 0)
