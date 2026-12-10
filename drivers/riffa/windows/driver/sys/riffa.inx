@@ -58,6 +58,8 @@ AddProperty = DeviceIconProperty
 
 [DeviceIconProperty]
 DeviceIcon,,,,"%11%\setupapi.dll,-9"  
+; DEVPKEY_Device_FriendlyName (DEVPROP_TYPE_STRING): name shown for the device
+{a45c254e-df1c-4efd-8020-67d146a850e0},14,18,,%RIFFA.FRIENDLYNAME%
 
 [RIFFA.CopyFiles]
 riffa.sys
@@ -81,23 +83,6 @@ StartType      = 3                  ; SERVICE_DEMAND_START
 ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %12%\riffa.sys                            
 
-;-------------- Coinstaller installation
-;[DestinationDirs]
-;CoInstaller_CopyFiles = 11
-
-[RIFFA_Inst.NT.CoInstallers]
-AddReg=CoInstaller_AddReg
-CopyFiles=CoInstaller_CopyFiles
-
-[CoInstaller_CopyFiles]
-WdfCoInstaller$KMDFCOINSTALLERVERSION$.dll
-
-;[SourceDisksFiles]
-;WdfCoInstaller$KMDFCOINSTALLERVERSION$.dll=1 ; make sure the number matches with SourceDisksNames
-
-[CoInstaller_AddReg]
-HKR,,CoInstallers32,0x00010000, "WdfCoInstaller$KMDFCOINSTALLERVERSION$.dll,WdfCoInstaller"
-
 [RIFFA_Inst.NT.Wdf]
 KmdfService = RIFFA, RIFFA_wdfsect
 
@@ -113,3 +98,4 @@ RIFFA.ALTERADESC = " for Altera(R) FPGA"
 RIFFA.DEBUG = "Riffa PCIe Driver"
 DISK_NAME = "RIFFA Install Disk"
 ONI = "Open Ephys ONI "
+RIFFA.FRIENDLYNAME = "Open Ephys ONI PCIe Device"

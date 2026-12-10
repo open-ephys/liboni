@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
 // ----------------------------------------------------------------------
 // Copyright (c) 2016, The Regents of the University of California All
 // rights reserved.
@@ -61,7 +62,9 @@ int fpga_list(fpga_info_list * list);
 
 /**
  * Initializes the FPGA specified by id. On success, returns a pointer to a 
- * fpga_t struct. On error, returns NULL. Each FPGA must be opened before any 
+ * fpga_t struct. On error (including no FPGA with that id), returns NULL.
+ * The handle is not inherited by programs started with exec. Each FPGA must
+ * be opened before any 
  * channels can be accessed. Once opened, any number of threads can use the 
  * fpga_t struct.
  */
@@ -82,8 +85,10 @@ void fpga_close(fpga_t * fpga);
  * packets) before timing out. If timeout is zero, this call may block 
  * indefinitely. Multiple threads sending on the same channel may result in 
  * corrupt data or error. This function is thread safe across channels.
- * On success, returns the number of words sent. On error returns a negative 
- * value. 
+ * On success, returns the number of words sent. On a timeout, an abort (reset,
+ * device removal, kill) or any other error the driver reports, returns
+ * -1000 - (words sent before it), printing a message (as the Windows library).
+ * Returns -1 if fpga is NULL or the request cannot reach the driver.
  */
 int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff, 
 	int last, long long timeout);
@@ -100,10 +105,18 @@ int fpga_send(fpga_t * fpga, int chnl, void * data, int len, int destoff,
  * (between packets) before timing out. If timeout is zero, this call may block 
  * indefinitely. Multiple threads receiving on the same channel may result in 
  * corrupt data or error. This function is thread safe across channels.
- * On success, returns the number of words written to the data array. On error 
- * returns a negative value. 
+ * On success, returns the number of words written to the data array. On a
+ * timeout, an abort or any other error the driver reports, returns
+ * -1000 - (words received before it), printing a message (as the Windows
+ * library). Returns -1 if fpga is NULL or the request cannot reach the driver.
  */
 int fpga_recv(fpga_t * fpga, int chnl, void * data, int len, long long timeout);
+
+/**
+ * Same as fpga_recv, without the "Operation timed out or was aborted" message.
+ */
+int fpga_recv_noTimeoutMsg(fpga_t * fpga, int chnl, void * data, int len,
+	long long timeout);
 
 /**
  * Resets the state of the FPGA and all transfers across all channels. This is
@@ -127,6 +140,16 @@ int fpga_lock(fpga_t * fpga);
  * Returns nonzero if this handle did not have the lock.
  */
 int fpga_unlock(fpga_t * fpga);
+
+/**
+ * Requests a reload of the device, for firmware updaters: after the FPGA was
+ * reprogrammed (which resets its PCIe endpoint), the device is removed and the
+ * bus rescanned when this handle is closed, so the new firmware is found
+ * again (retried for a while if the FPGA takes time to boot). Requires this
+ * handle to hold the lock. Returns 0 if the request was accepted, -1 otherwise
+ * (not the lock owner, or already requested).
+ */
+int fpga_driver_request_reload(fpga_t * fpga);
 
 #ifdef __cplusplus
 }

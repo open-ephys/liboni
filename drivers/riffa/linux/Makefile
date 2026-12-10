@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 # ----------------------------------------------------------------------
 # Copyright (c) 2016, The Regents of the University of California All
 # rights reserved.
@@ -62,7 +63,11 @@ DRVR_HDR := riffa_driver.h
 DBUGVAL := DBUG
 
 obj-m += $(NAME).o
-$(NAME)-y := riffa_driver.o circ_queue.o
+$(NAME)-y := riffa_driver.o
+
+# The rules below are for the userspace build; Kbuild (KERNELRELEASE set) only needs
+# obj-m above, and would otherwise see two recipes for $(NAME).o (module and library)
+ifeq ($(KERNELRELEASE),)
 
 # Helper functions
 define assert
@@ -98,7 +103,7 @@ $(NAME).ko: *.c *.h
 	sed -i 's/#define VENDOR_ID1 [^\n]*/#define VENDOR_ID1 0x$(VENDOR_ID1)/g' $(DRVR_HDR)
 	sed -i 's/#define DEBUG [^\n]*/#define DBUG 1/g' $(DRVR_HDR)
 	sed -i 's/#define DBUG [^\n]*/#define $(DBUGVAL) 1/g' $(DRVR_HDR)
-	make -C $(KDIR) SUBDIRS=`pwd` modules
+	make -C $(KDIR) M=$(shell pwd) modules
 	rm -rf $(LIB_OBJS)
 
 $(NAME).so.$(LIB_VER): $(LIB_OBJS)
@@ -152,4 +157,4 @@ uninstall:
 	ldconfig
 	depmod
 
-
+endif
